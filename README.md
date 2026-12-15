@@ -1,6 +1,6 @@
 # Dark Carnival Merged
 
-Сборка Lua для Umbrella и режима Dark Carnival. Основана на [сборке int3re 3.8.59](https://github.com/int3re/dark-carnival-update/tree/dark-carnival-v3.8.59).
+Сборка  режима Dark Carnival. Основана на [сборке int3re 3.8.59](https://github.com/int3re/dark-carnival-update/tree/dark-carnival-v3.8.59).
 
 ## Обновление в Umbrella
 
