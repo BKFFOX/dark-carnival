@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.71"
+local DC_VERSION = "3.8.72"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -33380,14 +33380,32 @@ function M.snap_goal_traversable(pos, goal, max_r)
 	return goal
 end
 
-function M.ensure_path(pos, goal, force)
+function M.ensure_path(pos, goal, force, measure)
 	local t = now_fn()
 	local c = run.path
 	local d_goal = (goal - pos):Length2D()
 	local goal_tol = math.min(180, math.max(55, d_goal * 0.14))
-	if not force and c and t < c.until_t and (c.goal - goal):Length2D() < goal_tol and c.walls == (run.wall_version or 0) then
+	if not force and c and t >= (c.built_at or t) and t < c.until_t
+        and ((not measure and (c.goal-goal):Length2D()<goal_tol)
+            or (measure and c.goal.x==goal.x and c.goal.y==goal.y and c.goal.z==goal.z)) and c.walls == (run.wall_version or 0) then
 		return c
 	end
+    -- Distance estimates must never move the cursor of the route being walked.
+    measure=measure and not force
+    local memo=measure and run.nav_eta
+    if memo and memo.active==c and t>=memo.built_at and t<memo.until_t
+        and memo.goal.x==goal.x and memo.goal.y==goal.y and memo.goal.z==goal.z
+        and memo.z==pos.z and (pos.x-memo.x)^2+(pos.y-memo.y)^2<4096
+        and memo.walls==(run.wall_version or 0) and memo.room==run.encounter
+        and memo.stage==run.stage_start_at and memo.air==run.in_airlock
+        and memo.open==run.backstage_open and memo.gate==run.backstage_since
+        and memo.life==run.revived and (run.manual_until or -1)<memo.built_at
+        and memo.trees==run.tree_cache and memo.nav==run.nav_cache
+        and (not memo.trees or t<(memo.trees.until_t or 0))
+        and (not run.wall_cells or not next(run.wall_cells))
+        and (not TempTrees or (TempTrees.Count and TempTrees.Count()==0)) then
+        return memo
+    end
 	local points, plen, exhausted = nil, nil, false
 	local far_goal = d_goal > 1600 or run.backstage_since ~= nil
 	local native_path = GridNav.BuildPath(pos, goal, false)
@@ -33446,8 +33464,17 @@ function M.ensure_path(pos, goal, force)
 	end
 	local ttl = points and 2.2 or 2.0
 	c = {goal = goal, until_t = t + ttl, built_at = t, points = points, idx = 1, len = plen, walls = run.wall_version or 0, native = native_ok, engine = native_ok and native_path or nil}
-	run.path = c
-	return c
+    if measure then
+        c.x,c.y,c.z,c.active=pos.x,pos.y,pos.z,run.path
+        c.room,c.stage,c.air=run.encounter,run.stage_start_at,run.in_airlock
+        c.open,c.gate,c.life=run.backstage_open,run.backstage_since,run.revived
+        c.trees,c.nav=run.tree_cache,run.nav_cache
+        c.until_t=t+(points and 0.20 or 0.10)
+        run.nav_eta=c
+    else
+        run.path,run.nav_eta=c,nil
+    end
+    return c
 end
 
 -- Follow the engine polyline in order. On switchbacks, distance to the
@@ -33511,7 +33538,8 @@ function M.exit_bend(owner,pos,goal,t)
 end
 
 function M.path_length(pos, goal)
-	local c = M.ensure_path(pos, goal, false)
+    local measure=(run.hold and run.hold.pos==goal) or (run.backstage_since and run.last_exit_goal==goal)
+    local c = M.ensure_path(pos, goal, false,measure)
 	local points = c and c.points
 	if not points or #points == 0 then return (goal - pos):Length2D() end
 	local idx = math.max(1, math.min(#points, c.idx or 1))
@@ -36408,6 +36436,7 @@ local function stage_step(hero)
 			set_task("backstage","cross")
 			shared.goal={x=through_pt.x,y=through_pt.y,until_t=t_now+0.5}
 			local direct=NAV.clear_line_wide(pos,through_pt,22)
+            route.clear_cross=direct
 			if route.step~=0 and (not direct or route.step==1 or route.step==2) then
 				local nudge=plates.door_side_step(route,pos)
 				if nudge then move_to(nudge,false); return true end
@@ -36423,7 +36452,7 @@ local function stage_step(hero)
 		local exit_wp = waypoint(pos, through_pt)
 		shared.goal = {x = exit_wp.x, y = exit_wp.y, until_t = t_now + 2.5}
 		-- Use Blink / Phase Boots / Bearings / Drums / Force Boots / Shukuchi / instant speed buffs to storm the open door!
-		if t_now>=(route.mobility_at or 0) and plates.use_door_mobility(hero,pos,through_pt,dist_exit,stalled(pos,exit_goal,1.2)) then
+		if t_now>=(route.mobility_at or 0) and plates.use_door_mobility(hero,pos,through_pt,dist_exit,stalled(pos,exit_goal,1.2,eff_exit)) then
 			-- A rejected blink must not consume every tick at a closed corner.
 			route.mobility_at=t_now+0.5
 			set_task("backstage")
@@ -36456,7 +36485,7 @@ local function stage_step(hero)
 		end
 		if direct_safe and not NPC.IsStunned(hero) and not (roshan_live and roshan_dist < 760)
 			and (ep or wp_off or dist_exit <= 520
-				or (stalled(pos, exit_goal, 1.1) and (dist_exit <= 680 or hp > 0.34))) then
+				or (stalled(pos, exit_goal, 1.1,eff_exit) and (dist_exit <= 680 or hp > 0.34))) then
 			if not ep then
 				ep = {goal = exit_goal, until_t = t_now + 3.0, best = dist_exit, chk_t = t_now}
 				run.exit_push = ep
@@ -36549,7 +36578,7 @@ local function stage_step(hero)
 				end
 				-- Only take a single anti-bodyblock swing if a mob is ACTUALLY in front of our movement vector
 				-- (never stop for 3.5s attacking side/rear mobs when we're actually routing around a wall!)
-				if finale_phase < 3 and stalled(pos, exit_goal, 1.8) and t_now >= (run.rush_blk_at or 0) and not NPC.IsStunned(hero) then
+				if finale_phase < 3 and stalled(pos, exit_goal, 1.8,eff_exit) and t_now >= (run.rush_blk_at or 0) and not NPC.IsStunned(hero) then
 					local fdx, fdy = exit_wp.x - pos.x, exit_wp.y - pos.y
 					local flen = math.sqrt(fdx * fdx + fdy * fdy)
 					if flen > 1 then fdx, fdy = fdx / flen, fdy / flen end
@@ -36752,7 +36781,21 @@ local function stage_step(hero)
 			if fighting then run.progress = nil end
 			if not free_wave and (corridor or left <= 24) and fighting and eff_d > math.min(leash, corridor and 1100 or leash) then corridor_goal = hold end
 			local stuck, closest, slow = false, nil, 0
-			if far and not hurt and not fighting then stuck, closest, slow = stalled(pos, hold, 10) end
+			if far and not hurt and not fighting then stuck, closest, slow = stalled(pos, hold, 10,plen) end
+            if slow>=1.6 and run.hold and run.progress and t_fl-run.progress.moved_at>=0.85 and not run.walk_detour
+                and t_fl>=(run.hold.retry_at or 0) and not hero_restricted(hero)
+                and not shared.dc_dodger_pending and t_fl>(shared.dodge_until or 0)+0.5 then
+                run.hold.retry_at=t_fl+1.5
+                local side=-(run.detour_side or 1)
+                local q=scope.pick_skirt_detour(pos,hold,side)
+                if q and plates.clear_line_wide(pos,q,22) and spot.point_hazard(q.x,q.y,t_fl)<0.8 then
+                    run.nav_stick,run.walk_direct,run.path,run.last_move=nil,nil,nil,nil
+                    run.hold.bend,run.hold.retry_bend=nil,t_fl+1.5
+                    run.detour_side=side
+                    run.walk_detour={goal=hold,pt=q,side=side,until_t=t_fl+1.5,chk_x=pos.x,chk_y=pos.y,chk_t=t_fl}
+                    run.progress,stuck=nil,false
+                end
+            end
 			if stuck and closest and #units == 0 and not run.hold_override then
 				run.hold_override = {pos = closest, until_t = now() + 12}
 				run.progress = nil
@@ -47502,7 +47545,7 @@ local function move_to(pos, attack_move, skip_clip)
 	local sent, actual, redirected = order(attack_move and ORDER.DOTA_UNIT_ORDER_ATTACK_MOVE or ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, pos, nil, skip_clip)
 	if sent == false then return end
 	pos = actual or pos
-	run.last_move = {pos = pos, attack = attack_move, approach = approach and not redirected, sent_t = t, until_t = t + 1.5}
+	run.last_move = {pos = pos, attack = attack_move, walk_ok=not redirected and not skip_clip, approach = approach and not redirected, sent_t = t, until_t = t + 1.5}
 	shared.goal = {x = pos.x, y = pos.y, until_t = t + 2}
 end
 
@@ -47513,9 +47556,9 @@ end
 -- counts as stalled; measures along the A* path when available so winding corridors don't false-fire.
 ---@param pos Vector
 ---@return boolean, Vector, number
-local function stalled(pos, goal, patience)
+local function stalled(pos, goal, patience, measured)
 	local p = run.progress
-	local d = scope.path_length and scope.path_length(pos, goal) or (pos - goal):Length2D()
+	local d = measured or (scope.path_length and scope.path_length(pos, goal)) or (pos - goal):Length2D()
 	local t = now()
 	if not p or (p.goal - goal):Length2D() > 200 then
 		p = {goal = goal, best = d, best_pos = pos, since = t, move_x = pos.x, move_y = pos.y, moved_at = t}
@@ -48470,12 +48513,40 @@ end
 
 -- Follows the path; on stall without mobs/dodge, stamps a 3-cell wall arc and re-routes via A*,
 -- GridNav.BuildPath, or a tangential skirt around chasms/cliffs/props (instead of blindly clicking into the cliff!).
+function plates.walk_paused(hero,pos,t)
+    local w=run.walk
+    if w and (w.room~=run.encounter or w.stage~=run.stage_start_at or w.air~=run.in_airlock
+        or w.gate~=run.backstage_since or w.open~=run.backstage_open or w.life~=run.revived
+        or t<w.tick or (run.manual_until or -1)>=w.tick) then
+        run.walk,run.walk_osc,run.walk_detour,run.walk_direct=nil,nil,nil,nil
+        run.path,run.nav_stick,run.nav_eta,run.progress,run.skirt=nil,nil,nil,nil,nil
+        w=nil
+    end
+    local paused=(run.anim and t<run.anim.t+run.anim.point)
+        or (run.swing and run.swing.in_range and t<(run.swing.release or 0))
+        or shared.dc_dodger_pending or t<(shared.dodge_until or 0) or hero_restricted(hero)
+    if paused or (w and t-w.tick>0.5) then
+        run.walk_osc=nil
+        if w then w.x,w.y,w.t,w.stalls,w.next=pos.x,pos.y,t,0,nil end
+        local d,f=run.walk_detour,run.walk_direct
+        if d then d.chk_x,d.chk_y,d.chk_t=pos.x,pos.y,t end
+        if f then f.chk_x,f.chk_y,f.chk_t,f.prog_t=pos.x,pos.y,t,t end
+    end
+    if w then w.tick=t end
+    return paused
+end
+
 walk_to = function(goal, attack_move)
 	local hero = Heroes.GetLocal()
 	if not hero or not goal then return end
 	local pos = Entity.GetAbsOrigin(hero)
 	local t = now()
 
+    local paused=plates.walk_paused(hero,pos,t)
+    local routing=run.task=="pull" or run.task=="approach" or run.task=="hunt" or run.task=="to_exit"
+    if run.walk_detour and run.walk_detour.recovery and (attack_move or not routing) then
+        run.walk_detour,run.nav_stick,run.path=nil,nil,nil
+    end
 	-- Active tangential detour around a cliff/chasm/statue: abort early if reached or stalled
 	local dt = run.walk_detour
 	if dt then
@@ -48549,7 +48620,7 @@ walk_to = function(goal, attack_move)
 	-- closing toward a distant goal (>450u), clear learned walls/detours and hand off to Dota's native engine
 	-- pathfinder (auto-extending while moving) so we smoothly cross narrow island bridges & multi-corner arenas.
 	local d_goal_now = (goal - pos):Length2D()
-	if d_goal_now > 450 and not NPC.IsStunned(hero) and t >= (shared.dodge_until or 0) + 0.6 then
+	if d_goal_now > 450 and not paused and t >= (shared.dodge_until or 0) + 0.6 then
 		local osc = run.walk_osc
 		if not osc or (osc.goal - goal):Length2D() > 260 or d_goal_now < (osc.best_d - 220) then
 			run.walk_osc = {goal = goal, x = pos.x, y = pos.y, best_d = d_goal_now, t = t}
@@ -48577,11 +48648,15 @@ walk_to = function(goal, attack_move)
 
 	local w = run.walk
 	if not w or (w.goal - goal):Length2D() > 160 or t - w.t > 3.2 then
-		w = {goal = goal, x = pos.x, y = pos.y, t = t, stalls = 0}
+		w = {goal=goal,x=pos.x,y=pos.y,t=t,tick=t,stalls=0,room=run.encounter,stage=run.stage_start_at,
+            air=run.in_airlock,gate=run.backstage_since,open=run.backstage_open,life=run.revived}
 		run.walk = w
 	elseif t - w.t > 1.05 then
 		local moved = math.sqrt((pos.x - w.x) ^ 2 + (pos.y - w.y) ^ 2)
 		local holding = t < (run.hazard_hold or 0) + 1 or t < (shared.dodge_until or 0) + 1
+        local last=run.last_move
+        if paused or (w.next and (not last or not last.walk_ok or not last.pos
+            or not last.sent_t or last.sent_t<w.t or (last.pos-w.next):Length2D()>60)) then holding=true end
 		if moved < 26 and not holding and not NPC.IsStunned(hero) and (goal - pos):Length2D() > 140 then
 			w.stalls = (w.stalls or 0) + 1
 			run.nav_stick = nil
@@ -48687,6 +48762,18 @@ walk_to = function(goal, attack_move)
 				learn_wall_cell(pos.x + math.cos(ba + 0.65) * 76, pos.y + math.sin(ba + 0.65) * 76, math.min(wttl, 32))
 				learn_wall_cell(pos.x + math.cos(ba - 0.65) * 76, pos.y + math.sin(ba - 0.65) * 76, math.min(wttl, 32))
 				run.path = nil
+                if routing and not attack_move and not run.in_airlock and not run.backstage_since then
+                    local side=run.detour_side or 1
+                    local q=pick_skirt_detour(pos,goal,side)
+                    if q and (q.x-pos.x)*ux+(q.y-pos.y)*uy<0.9*(q-pos):Length2D()
+                        and plates.clear_line_wide(pos,q,22) and scope.spot.point_hazard(q.x,q.y,t)<0.8 then
+                        run.walk_osc=nil
+                        run.walk_detour={goal=goal,pt=q,side=side,recovery=true,until_t=t+2.4,chk_t=t,chk_x=pos.x,chk_y=pos.y}
+                        w.x,w.y,w.t,w.next=pos.x,pos.y,t,q
+                        move_to(q,false)
+                        return
+                    end
+                end
 				log("walk blocked at", string.format("%.0f,%.0f", x, y), "- marking arc & rerouting")
 			else
 				-- Open-gate rush: stop side-stepping, order the doorway itself (watchdog inside walk_direct aborts us back to skirts)
@@ -48909,7 +48996,8 @@ function plates.exit_plan(hero,goal,t)
 	local score=phase=="cross" and (-depth+0.35*lateral) or dist
 	if r.wait_inside or phase~=r.phase or not r.best or score<r.best-24 or NPC.IsStunned(hero) then
 		r.progress,r.best=t,score
-	elseif phase~="inside" and t-r.progress>(phase=="cross" and 0.60 or 1.25) then
+	elseif phase~="inside" and t-r.progress>(phase=="cross" and
+        (entered and r.clear_cross and 1.8 or 0.60) or 1.25) then
 		r.step=(r.step+1)%4
 		r.nudge=nil
 		r.progress,r.best=t,score
@@ -48921,6 +49009,7 @@ function plates.exit_plan(hero,goal,t)
         end
 	end
 	if phase~=r.phase then
+        r.align,r.clear_cross=nil,nil
 		r.nudge=nil
 		run.last_move,run.path,run.nav_stick,run.walk_direct,run.walk_detour=nil,nil,nil,nil,nil
 	end
@@ -57983,6 +58072,7 @@ end
 -- (plates table is declared above read_hud so enter/leave hooks can call plates.retire_airlock)
 
 function plates.clear_nav_cache()
+    run.nav_eta,run.walk,run.walk_osc,run.progress=nil,nil,nil,nil
 	run.nav_cache, run.nav_cache_n, run.path_ok_cache, run.tree_cache, run.gnav_fast = nil, 0, nil, nil, nil
 	run.path, run.nav_stick, run.walk_detour, run.walk_direct = nil, nil, nil, nil
 	run.wall_cells, run.wall_version = nil, (run.wall_version or 0) + 1
