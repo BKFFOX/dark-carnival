@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.67"
+local DC_VERSION = "3.8.68"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -38373,6 +38373,7 @@ function selfplay.OnDraw()
 end
 
 function selfplay.OnGameEnd()
+    run.escape_map,run.escape_watch,run.breakout_stalls=nil,nil,nil
     scope.experience.save()
     spot.pause_style("waiting")
     run.holding_combo = nil
@@ -40405,6 +40406,7 @@ function best_spot(hx, hy, z, units, margin, goal, pull)
 			local gc = has_goal and (gscale * fight.dist(x, y, gx, gy)) or 0
 			local dir_bias = (not pushing) and (mom_pen * 0.45) or 0
 			local c = spot_cost(x, y, near_u, margin, nil, 0, 0, t) + r / 600 + lcost + gc + stuck_cost(hx, hy, x, y, t)
+                + (not pushing and run.utility and run.utility.map_cost and run.utility.map_cost[i] or 0)
 				+ closed_cost(x, y, z, pushing, t) + (known_ground(x, y) and 0 or unknown_pen) + dir_bias
 			if c < best_c then best_x, best_y, best_c = x, y, c end
 			local mc = c - dir_bias + mom_pen - (ri >= 2 and 0.22 or 0)
@@ -40651,6 +40653,144 @@ end
 
 -- Count blocked directions before casting. This coarse ring detects pressure,
 -- not collisions. For each escape ray test the whole path with actual hulls.
+local function blocked_exits(hero,pos,t)
+    local s=run.breakout_stalls
+    if not s then return end
+    if s.hero~=hero or s.room~=run.encounter or t<s.t or t-s.t>2.65
+        or (s.x-pos.x)^2+(s.y-pos.y)^2>72^2 then
+        run.breakout_stalls=nil
+        return
+    end
+    return s
+end
+local function failed_bearing(s,a,t)
+    if not s then return false end
+    for i=1,#s do
+        local b=s[i]
+        if t-b.t<2.65 and math.cos(a-b.a)>(b.wide and 0.80 or 0.88) then return true end
+    end
+    return false
+end
+-- Shared map of traversable cells. Expand from actual hero positions across
+-- connected terrain, reseeding on room changes. Never path through unverified cells.
+do
+    local floor,min,max=math.floor,math.min,math.max
+    local nav=use("assets.dc_nav")
+    local key=nav.grid_key
+    local offsets={1,-1,4096,-4096}
+    local function seed(m,k)
+        if m.tiles[k]~=nil or m.count>=65536 then return end
+        m.count=m.count+1
+        m.tiles[k]=0
+        m.tail=m.tail+1
+        m.queue[m.tail]=k
+    end
+    local function sample(m,k,z)
+        local x,y=(k//4096-1024)*64+32,(k%4096-1024)*64+32
+        local free=plates.grid_ok(x,y,z)
+        m.tiles[k]=free and 1 or -1
+        if free then
+            for i=1,4 do seed(m,k+offsets[i]) end
+        end
+    end
+    local function occupied(m,k,t)
+        local cells=run.wall_cells
+        return m.tiles[k]==-1 or (m.trees and m.trees[k]) or (cells and cells[k] and cells[k]>t)
+    end
+    local function penalty(m,x,y,ux,uy,t)
+        local cx,cy=floor(x/64),floor(y/64)
+        local k=key(cx,cy)
+        local shut=0
+        for j=1,4 do
+            local d=offsets[j]
+            if occupied(m,k+d,t) or occupied(m,k+d*2,t) or occupied(m,k+d*3,t) then shut=shut+1 end
+        end
+        local cost=shut>=2 and 3.1+(shut-2)*1.3 or shut*0.32
+        if occupied(m,k,t) then cost=cost+3 end
+        local exits=0
+        for i=-1,1 do
+            local ax,ay=ux-uy*i,uy+ux*i
+            local a=key(floor((x+ax*92)/64),floor((y+ay*92)/64))
+            local b=key(floor((x+ax*184)/64),floor((y+ay*184)/64))
+            if not occupied(m,a,t) and not occupied(m,b,t) then exits=exits+1 end
+        end
+        return cost+(exits==0 and 4 or exits==1 and 1.4 or 0)
+    end
+    function scope.scan_escape(pos,t)
+        if not run.utility or not GridNav or not GridNav.IsTraversable then return end
+        local m=run.escape_map
+        if not m or t<m.t or (m.count>=65536 and m.room~=run.encounter) then
+            m={tiles={},count=0,queue={},head=1,tail=0,cost={},t=t,step=0}
+            run.escape_map=m
+        end
+        local cell=key(floor(pos.x/64),floor(pos.y/64))
+        if m.cell==cell and m.room==run.encounter and t-m.t<0.049 then run.utility.map_cost=m.cost;return end
+        m.cell,m.room,m.t=cell,run.encounter,t
+        local start=os.clock()
+        local cache=plates.get_tree_cache()
+        m.trees=cache and cache.cells
+        -- Refresh nearby obstacles before spending any budget on distant terrain.
+        seed(m,cell)
+        for j=1,8 do
+            local i=m.step%12+1
+            local d=m.step<12 and 256 or m.step<24 and 384 or 128
+            m.step=(m.step+1)%36
+            local k=key(floor((pos.x+RING.cos[i]*d)/64),floor((pos.y+RING.sin[i]*d)/64))
+            if m.tiles[k]~=nil or m.count<65536 then
+                if m.tiles[k]==nil then m.count=m.count+1 end
+                sample(m,k,pos.z)
+            end
+        end
+        for j=1,16 do
+            if m.head>m.tail or (j%4==1 and os.clock()-start>0.00022) then break end
+            local k=m.queue[m.head]
+            m.queue[m.head]=nil
+            m.head=m.head+1
+            if m.tiles[k]==0 then sample(m,k,pos.z) end
+        end
+        for i=1,12 do
+            local ux,uy=RING.cos[i],RING.sin[i]
+            m.cost[i]=penalty(m,pos.x+ux*240,pos.y+uy*240,ux,uy,t)
+        end
+        run.utility.map_cost=m.cost
+    end
+end
+
+-- Preserve the first send time across reissued orders and transitions
+-- between kiting and breakout. Never learn a wall from crowd control.
+function scope.escape_progress(hero,pos,t,locked)
+    local p=run.escape_watch
+    local last=run.last_move
+    if locked or not last or not last.escape_order or not last.pos or not last.sent_t
+        or t<last.sent_t or t-last.sent_t>0.7 or shared.dc_dodger_pending or t<(shared.dodge_until or 0) then
+        run.escape_watch=nil
+        return
+    end
+    local dx,dy=last.pos.x-pos.x,last.pos.y-pos.y
+    if dx*dx+dy*dy<48^2 then run.escape_watch=nil;return end
+    local a=math.atan(dy,dx)
+    if not p or p.hero~=hero or p.room~=run.encounter or t<p.t or t-p.t>0.75
+        or (p.x-pos.x)^2+(p.y-pos.y)^2>=22^2 or math.cos(p.a-a)<0.80 then
+        run.escape_watch={x=pos.x,y=pos.y,t=t,a=a,room=run.encounter,hero=hero}
+        return
+    end
+    if t-p.t<0.32 then return end
+    local s=blocked_exits(hero,pos,t)
+    if not s then
+        s={hero=hero,room=run.encounter,x=pos.x,y=pos.y}
+        run.breakout_stalls=s
+    end
+    s.t=t
+    if not failed_bearing(s,p.a,t) then
+        if #s>=6 then table.remove(s,1) end
+        s[#s+1]={a=p.a,t=t,wide=true}
+    end
+    run.escape_watch,run.breakout,run.peel,run.flee_lock,run.mv,run.spot=nil,nil,nil,nil,nil,nil
+    if run.contact then run.contact.dest=nil end
+    if run.utility then run.utility.at=nil end
+end
+
+
 local function pressure_ring(pos,units)
 	local close,press,shut,walls={},0,0,0
 	for _,u in ipairs(units) do
@@ -40745,7 +40885,7 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
     end
     local urgent=dd.contact_plan(hero,pos,units,t,ms,hull,ranged,point,RING,run.utility and run.utility.open,c)
     local function clear(dest)
-        return breakout_lane(pos,dest,near,hull,false)
+        return plates.grid_ok(dest.x,dest.y,pos.z) and breakout_lane(pos,dest,near,hull,false)
             and breakout_safe(hero,pos,dest,hull,t)
             and dd.spell_clear(hero,pos,dest.x,dest.y)
     end
@@ -40755,6 +40895,14 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
         return true
     end
     if not urgent then return false end
+    local stalls=blocked_exits(hero,pos,t)
+    local cost=run.utility and run.utility.map_cost
+    if stalls or cost then
+        for i=1,12 do
+            if failed_bearing(stalls,RING[i],t) then c.ranks[i]=-math.huge
+            elseif cost then c.ranks[i]=c.ranks[i]-math.min(480,cost[i]*100) end
+        end
+    end
     for attempt=1,12 do
         local k,score=nil,-math.huge
         for i=1,12 do
@@ -40773,7 +40921,7 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
                 local sent,actual=order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dest)
                 if not sent then return false end
                 c.dest,c.sent,c.moving=actual or dest,t,true
-                run.last_move={pos=c.dest,attack=false,sent_t=t,until_t=t+0.32}
+                run.last_move={pos=c.dest,attack=false,sent_t=t,until_t=t+0.32,escape_order=true}
                 run.swing,run.flee_lock,run.mv,run.spot,run.breakout=nil,nil,nil,nil,nil
                 if run.anim and t<run.anim.t+run.anim.point then run.anim,run.last_shot=nil,nil end
                 shared.kiting_until=t+0.26
@@ -40789,24 +40937,6 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
     return false
 end
 
-local function blocked_exits(hero,pos,t)
-    local s=run.breakout_stalls
-    if not s then return end
-    if s.hero~=hero or s.room~=run.encounter or t<s.t or t-s.t>2.65
-        or (s.x-pos.x)^2+(s.y-pos.y)^2>72^2 then
-        run.breakout_stalls=nil
-        return
-    end
-    return s
-end
-local function failed_bearing(s,a,t)
-    if not s then return false end
-    for i=1,#s do
-        local b=s[i]
-        if t-b.t<2.65 and math.cos(a-b.a)>0.88 then return true end
-    end
-    return false
-end
 function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	local ms=Enum.ModifierState
 	local phased=(ms.MODIFIER_STATE_NO_UNIT_COLLISION and NPC.HasState(hero,ms.MODIFIER_STATE_NO_UNIT_COLLISION))
@@ -40841,7 +40971,7 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 		run.peel=nil
 		run.flee_lock,run.mv,run.spot,run.swing=nil,nil,nil,nil
 		if run.anim and t<run.anim.t+run.anim.point then run.anim,run.last_shot=nil,nil end
-		run.last_move={pos=dest,attack=false,sent_t=t,until_t=t+0.65}
+		run.last_move={pos=dest,attack=false,sent_t=t,until_t=t+0.65,escape_order=true}
 		shared.kiting_until=t+0.35
 		return true
 	end
@@ -40854,7 +40984,7 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
             old.progress_t,old.remaining=t,remaining
             stalled=false
         end
-		if (pos-old.dest):Length2D()>38 and not stalled and breakout_lane(pos,old.dest,near,hull,phased)
+		if (pos-old.dest):Length2D()>38 and not stalled and not failed_bearing(stalls,math.atan(old.dest.y-pos.y,old.dest.x-pos.x),t) and breakout_lane(pos,old.dest,near,hull,phased)
 			and breakout_safe(hero,pos,old.dest,hull,t) then
 			set_task("breakout")
 			if t-old.t<0.26 or NPC.IsRunning(hero) then return true end
@@ -40893,6 +41023,12 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 				local gap,needs_phase=breakout_lane(pos,dest,near,hull,phased or try_phase)
 				if gap and plates.grid_ok(dest.x,dest.y,pos.z) then
 					local score=gap+dist*0.32
+                    local cost=run.utility and run.utility.map_cost
+                    if cost then
+                        local i=j//2+1
+                        local penalty=j%2==0 and cost[i] or (cost[i]+cost[i%12+1])*0.5
+                        score=score-penalty*math.min(80,dist*0.45)
+                    end
 					if goal_d>160 then score=score+(goal_d-(goal-dest):Length2D())*0.30 end
 					if heading then score=score+math.cos(a-heading)*52 end
 					for _,u in ipairs(near) do
@@ -41864,7 +42000,16 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		run.body_trapped_pos = nil
 	end
 	local stuck_bodies = (run.body_trapped_until ~= nil and t < run.body_trapped_until and close_melee >= 1.8)
-	local close_u,press,blocked,walls=pressure_ring(pos,units)
+	scope.escape_progress(hero,pos,t,is_rooted or is_tethered or NPC.IsStunned(hero) or fight.busy(hero)
+        or exit_rush or run.minigame or run.in_airlock or spot.active)
+    scope.scan_escape(pos,t)
+    local close_u,press,blocked,walls=pressure_ring(pos,units)
+    local jam=blocked_exits(hero,pos,t)
+    if jam and run.utility then
+        for i=1,12 do
+            if failed_bearing(jam,RING[i],t) then run.utility.open[i]=false end
+        end
+    end
 	local boxed=press>=2 and (stuck_bodies or (walls>=3 and blocked>=6)
 	    or (press>=3 and blocked>=8 and (ranged or hp<0.75 or press>=4))
 	    or (run.style_auto and blocked>=6 and (press>=3 or walls>=2) and (ranged or hp<0.70 or stuck_bodies)))
@@ -42305,7 +42450,12 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		run.mv.escape=(label=="retreat" or label=="evade" or label=="breakout") and hp<=0.34 and (x-hx)^2+(y-hy)^2>95^2
 		run.spot = {x = x, y = y, until_t = t + 0.6}
 		local dest = Vector(x, y, pos.z)
-		if label=="approach" and run.utility and not goal and not boxed and not exit_rush then
+		if not goal and not exit_rush and (label=="kite" or label=="retreat" or label=="evade")
+            and failed_bearing(blocked_exits(hero,pos,t),a,t) then
+            run.mv,run.spot=nil,nil
+            return scope.breakout_step(hero,pos,close_u,t,nil,hp,blocked)
+        end
+        if label=="approach" and run.utility and not goal and not boxed and not exit_rush then
             local c=run.contact
             if c and c.hero==hero and c.t==t and c.n>0 then
                 local len=math.max(1,fight.dist(hx,hy,x,y))
@@ -42346,7 +42496,7 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		local last = run.last_move
 		if not scope.combat_move_active(hero,last,dest,t) then
 			local sent,actual,redirected = order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dest)
-			run.last_move = sent and {pos = actual or dest, attack = false, approach=label=="approach" and not redirected, sent_t=t, until_t = t + 1, attack_target = focus and focus.npc} or nil
+			run.last_move = sent and {pos = actual or dest, attack = false, escape_order=not redirected and (label=="evade" or label=="kite" or label=="retreat" or label=="breakout"), approach=label=="approach" and not redirected, sent_t=t, until_t = t + 1, attack_target = focus and focus.npc} or nil
 			if redirected then run.spot,run.mv=nil,nil end
 			if strict and not sent then return false end
 		end
@@ -56269,6 +56419,7 @@ return function(scope)
         A.dx,A.dy,A.hold,A.cool,A.urgent,A.bad=nil,nil,nil,nil,nil,0
         A.prev_hp,A.prev_at,A.frame=nil,nil,nil
         A.was_safe=nil
+        A.map_cost=nil
         for i=1,10 do selected[i]=nil end
     end
     A.reset()
@@ -56450,6 +56601,7 @@ return function(scope)
                         local dx,dy=ux*len,uy*len
                         local risk=simulate(n,dx,dy,min(1,ms*0.18/len),min(1,ms*0.43/len),false,point,light)
                         local score=-weight*risk-(j==1 and 0.12 or 0.38)
+                        if A.map_cost then score=score-A.map_cost[i]*(j==1 and 0.38 or 0.75) end
                         if pack_count>0 then
                             score=score+parked-pack_cost(pack_count,ux,uy,len,ms)
                         elseif urgent and not light and #units>=3 and #units<=12 then
