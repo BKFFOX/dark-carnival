@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.75"
+local DC_VERSION = "3.8.76"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -5681,6 +5681,7 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	end
 	if crowded and ctx then ctx.under_pressure=true end
     q.buffer=ctx and ctx.feedback and ctx.feedback.buffer(q.primary) or 0
+    local wheel_extra=ctx and ctx.feedback and ctx.feedback.wheel_margin and ctx.feedback.wheel_margin() or 0
 	local cands = build_candidates(hx, hy, def.hull, q, ctx, spot_sz, t, tether_anchor, flying_w, ms)
 	local tx, ty = ctx and ctx.target_x, ctx and ctx.target_y
 	local is_boss = (ctx and ctx.is_boss) == true
@@ -5739,6 +5740,22 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 		local len=math.max(135,math.min(430,ms*(q.min_tti or 0)+65))
 		cands[#cands+1]={x=hx+cur_ux*len,y=hy+cur_uy*len,bonus=380}
 	end
+    local gate=ctx and ctx.gate
+    if gate and not (is_wheel or spot_sz or q.outside_safe or q.spread or tether_anchor or def.tethered) then
+        local gx,gy=gate.x-hx,gate.y-hy
+        local depth=gx*gate.ux+gy*gate.uy
+        local side=gx*gate.uy-gy*gate.ux
+        if depth>=-45 and depth<=940 and math.abs(side)<890 then
+            local offset=side<0 and -1 or 1
+            for i=1,3 do
+                local lane=i==1 and 0 or i==2 and 110*offset or -110*offset
+                local dx,dy=gx+gate.ux*72-gate.uy*lane,gy+gate.uy*72+gate.ux*lane
+                local len=math.sqrt(dx*dx+dy*dy)
+                local k=math.min(1,580/math.max(1,len))
+                cands[#cands+1]={x=hx+dx*k,y=hy+dy*k,bonus=90,gate=k==1}
+            end
+        else gate=nil end
+    else gate=nil end
     local strikes=q.primary and q.primary.nether_pre and D.blast_deadlines(t,filter_fn)
     local heading=moving and ctx and ctx.move_goal
 	local best, best_sc, best_t_reach = nil, -math.huge, 99
@@ -5895,7 +5912,10 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 			end
 			-- A glancing route should lose to open space even if it preserves DPS.
 			-- When boxed in (rank == 2.5), centering the narrow gap dominates future risk along the lane!
-			if seg.wheel_gap then sc = sc - (HAZ.WHEEL_GAP-seg.wheel_gap)*(rank == 2.5 and 240 or 65) end
+			if seg.wheel_gap then
+                sc=sc-(HAZ.WHEEL_GAP-seg.wheel_gap)*(rank==2.5 and 240 or 65)
+                if wheel_extra>0 then sc=sc-math.max(0,12+wheel_extra-seg.wheel_gap)*95 end
+            end
 			if is_wheel and not spot_sz and wheels.dot and dist>10 then
 					if dist<94 then sc=sc-(94-dist)*14 end
 					if wheels.dot<0 then sc=sc+wheels.dot*(q.min_tti<0.7 and 2150 or 1000) end
@@ -5945,6 +5965,12 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 				local d_ex0 = math.sqrt((hx - ctx.exit_x)^2 + (hy - ctx.exit_y)^2)
 				local d_ex1 = math.sqrt((cx - ctx.exit_x)^2 + (cy - ctx.exit_y)^2)
 				sc = sc + math.max(-600, math.min(600, (d_ex0 - d_ex1) * 2.2))
+                if gate then
+                    local d0=math.sqrt((hx-gate.x)^2+(hy-gate.y)^2)
+                    local d1=math.sqrt((cx-gate.x)^2+(cy-gate.y)^2)
+                    sc=sc+math.max(-2400,math.min(1800,(d0-d1)*(crowded and 7 or 5)))
+                    if d1>d0+65 then sc=sc-900 end
+                end
 			end
 
 			-- Kite-direction harmony: when selfplay is kiting away from a wave, bias dodges ALONG the kite path!
@@ -6016,8 +6042,19 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 					-- An imminent impact is worse than a short crossing through a burn.
 					rank,strictly_safe=math.min(rank,0.92),false
 				end
-				if rank > best_rank or (rank == best_rank and sc > best_sc) then
-				best_rank, best_sc = rank, sc
+				if c.gate and gate and not seg.imminent_mid and not seg.outside_safe and not seg.wheel_hits
+                    and not seg.bounce and not seg.landing and not seg.meteor_late and not seg.pie_slack then
+                    local margin=math.max(0.18,(wheels.lag or 0)+0.11)
+                    local late=seg.end_danger>0 and seg.first_hit and seg.first_hit.sh=="circle"
+                        and q.count==1 and seg.first_hit.t_hit and seg.first_hit.t_hit>t+t_reach+margin
+                        and seg.min_tti>t_reach+margin and seg.end_tti>margin
+                    if (strictly_safe and rank>=2.9) or late then
+                        rank,strictly_safe=3,true
+                        sc=sc+6500
+                    end
+                end
+                if rank > best_rank or (rank == best_rank and sc > best_sc) then
+                best_rank,best_sc=rank,sc
 				best_t_reach = t_reach
 				best = {
 					x = cx, y = cy, z = hz_z,
@@ -6098,6 +6135,34 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	        end
 	    end
 	end
+    if not best and can_try_route and q.count==1 and pri and pri.x and pri.y and q.min_tti>0.16
+        and not tether_anchor and (pri.sh=="circle" or (pri.sh=="capsule" and pri.ux and pri.uy)) then
+        local line=pri.sh=="capsule"
+        local ox,oy=hx-pri.x,hy-pri.y
+        local old=line and math.abs(ox*pri.uy-oy*pri.ux) or math.sqrt(ox*ox+oy*oy)
+        local score=20
+        local length=math.max(42,math.min(100,(q.min_tti-0.09)*ms))
+        for i=1,RAY_N,2 do
+            local x,y=ox+length*RAY_COS[i],oy+length*RAY_SIN[i]
+            local gap=line and math.abs(x*pri.uy-y*pri.ux) or math.sqrt(x*x+y*y)
+            local ax,ay=x+pri.x,y+pri.y
+            if gap-old>score and not segment_bodyblocked(hx,hy,ax,ay,def.hull,blockers) then
+                local ok,clear=check_walkable(hx,hy,ax,ay,hz_z)
+                if ok and clear then
+                    local turn=face_time(hero,ax,ay,hz_z)
+                    local dt=length/ms+turn
+                    if dt<q.min_tti-0.02 then
+                        local seg=HAZ.eval_segment(hx,hy,ax,ay,t,ms,filter_fn,turn,wheels)
+                        if not seg.imminent_mid and not seg.outside_safe and not seg.wheel_hits
+                            and (not seg.first_hit or seg.first_hit==pri) then
+                            score,best_t_reach=gap-old,dt
+                            best={x=ax,y=ay,z=hz_z,safe=false,t_reach=dt,sc=-1000}
+                        end
+                    end
+                end
+            end
+        end
+    end
 	return best, best_t_reach
 end
 
@@ -6500,7 +6565,7 @@ local function issue_dodge_move(hero, pt, hx, hy, why, hold, def, filter_fn, for
 			-- Give one lost move a retry before the 220 ms stall pivot. A hero
 			-- already at the destination or still turning needs no new order.
 			local retry=not running and not hold and D.commit and D.commit.sent
-				and not D.commit.retried and t>=D.commit.stall_t+0.14
+				and not D.commit.retried and t>=D.commit.stall_t+(D.protect_step and 0.085 or 0.14)
 				and (pt.x-hx)^2+(pt.y-hy)^2>32^2
 			if (hold or not D.commit or D.commit.sent) and dt < (running and 0.75 or 0.30) and not retry then return true end
 		elseif dt < 0.095 then
@@ -6509,7 +6574,7 @@ local function issue_dodge_move(hero, pt, hx, hy, why, hold, def, filter_fn, for
 			if hold or not pt.safe then return true end
 			local turn = face_time(hero, last_move_x, last_move_y, pt.z or 0)
 			local old = HAZ.eval_segment(hx,hy,last_move_x,last_move_y,def.gt,def.ms,filter_fn,turn,WHEEL_ORDER)
-			if not old.outside_safe and not old.imminent_mid and old.end_danger == 0 then return true end
+			if not old.outside_safe and not old.imminent_mid and old.end_danger == 0 and not (D.protect_step and not running) then return true end
 		end
 	end
 	-- 3) Respect Humanizer per-tick order budget so our dodge order is NEVER dropped by spam filter
@@ -6533,6 +6598,9 @@ local function issue_dodge_move(hero, pt, hx, hy, why, hold, def, filter_fn, for
 		if D.commit.sent then D.commit.retried=true end
 		D.commit.sent=true
 	end
+    if not hold and ctx and ctx.feedback and ctx.feedback.moved and forecast and forecast.primary then
+        ctx.feedback.moved(forecast.primary,def.gt,hx,hy,pt)
+    end
     if not hold and ctx and ctx.feedback and forecast and forecast.primary and pt.safe then
         ctx.feedback.sent(forecast.primary,def.gt,hero)
     end
@@ -7241,7 +7309,8 @@ function D.tick(hero, ctx)
 			end
 		end
 	end
-    D.protect_step = (q.skillshot_soon or HAZ.early_skillshot(q.primary)) == true
+    D.protect_step = not not (q.skillshot_soon or HAZ.early_skillshot(q.primary)
+        or (q.primary and (q.primary.nether_pre or q.primary.pugna_warning or q.primary.landing)))
     if D.protect_step and ctx then ctx.under_pressure = true end
 
 	if spot_sz and ctx and ctx.lifesteal and not (track or q.outside_safe or q.spread)
@@ -7288,7 +7357,7 @@ function D.tick(hero, ctx)
 	-- Reset stall streak once hero actually breaks free (>115u away, so zombie/creep crowd shoves don't reset it!) or 1.6s passes cleanly
 	local clock_tick = os.clock()
 	-- A prior bodyblock must not suppress a new urgent escape.
-	local urgent_step = can_walk and (q.outside_safe or (q.danger > 0
+	local urgent_step = can_walk and (D.protect_step or q.outside_safe or (q.danger > 0
 		and (q.has_cc or q.max_tier >= TIER_HEAVY) and q.min_tti <= 0.60))
 	-- A wait to attack a body blocker belongs only to the hazard that caused it.
 	if urgent_step or stall_streak.yield_hazard ~= q.primary or clock_tick >= stall_streak.yield_until then
@@ -7323,7 +7392,11 @@ function D.tick(hero, ctx)
 			local left=q.min_tti-remaining/math.max(1,def.ms)-live_lat
 			stall_wait=math.max(0.13,math.min(stall_wait,left+0.07))
 		end
-		local backwards=D.commit.progress and remaining>(D.commit.remaining or remaining)+28
+        if D.protect_step and not def.tethered and not (q.primary and q.primary.wheel) then
+            local lead=adapt and adapt.lead and adapt.lead(q.primary) or 0
+            stall_wait=math.max(0.115,math.min(stall_wait,0.19-lead*0.55,(q.min_tti or 1)*0.45))
+        end
+        local backwards=D.commit.progress and remaining>(D.commit.remaining or remaining)+28
 			and (smash or D.commit.escape or q.has_cc) and not def.tethered
 		if remaining < (D.commit.remaining or math.huge) - math.min(16,def.ms*0.08) then
 			D.commit.remaining, D.commit.stall_t, D.commit.progress = remaining, t_now, true
@@ -7455,7 +7528,11 @@ function D.tick(hero, ctx)
 		return false
 	end
 
-	if fast_commit and ctx and enemy_snapshot and enemy_snapshot.t==def.gt and enemy_snapshot.close>=2 then
+	if fast_commit and ctx and ctx.gate then
+        local g=ctx.gate
+        if (fast_commit.x-g.x)^2+(fast_commit.y-g.y)^2>(hx-g.x)^2+(hy-g.y)^2+40^2 then fast_commit=nil end
+    end
+    if fast_commit and ctx and enemy_snapshot and enemy_snapshot.t==def.gt and enemy_snapshot.close>=2 then
 	    ctx.under_pressure=true
 	end
 	local best_pt, t_reach = nil, 99
@@ -7466,7 +7543,7 @@ function D.tick(hero, ctx)
 	elseif can_walk then
 		best_pt, t_reach = find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	end
-    if can_walk and not (spot_sz or rush_door or q.spread or def.tethered or resume or def.other_ms)
+    if can_walk and not (spot_sz or rush_door or (ctx and ctx.gate) or q.spread or def.tethered or resume or def.other_ms)
         and q.primary and q.primary.layer=="lin" and #HAZ.active_list()>1 then
         local route=D.crossfire(hero,hpos,def,filter_fn,best_pt)
         if route then best_pt,t_reach=route,route.t_reach end
@@ -7549,7 +7626,10 @@ function D.tick(hero, ctx)
 	local incoming_ray = q.primary and q.primary.radial_ray and q.min_tti<3.3
 	local urgent_shot = q.skillshot_soon or HAZ.early_skillshot(q.primary) or q.escape or HAZ.escape.urgent(q.primary) or q.primary and (q.primary.hook or q.primary.bone_windup or q.primary.rolling or q.primary.slide or q.primary.gush or q.primary.flame or q.primary.charge
 		or (q.primary.ranged_shot and q.min_tti <= 0.85))
-	local allow_lazy = not meteor(q.primary) and q.all_exact_tti and not incoming_ray and not urgent_shot and not (q.primary and q.primary.wheel)
+	local spatial=q.primary and (HAZ.early_skillshot(q.primary) or q.primary.nether_pre or q.primary.pugna_warning
+        or q.primary.landing or (q.primary.ability_name and (q.primary.sh=="capsule" or q.primary.sh=="circle" or q.primary.sh=="zone")))
+    if spatial then urgent_shot=true; D.protect_step=true end
+    local allow_lazy = not meteor(q.primary) and q.all_exact_tti and not incoming_ray and not urgent_shot and not (q.primary and q.primary.wheel)
 	local swing_rem = (ctx and tonumber(ctx.swing_rem)) or 0
 	local finish_swing = not meteor(q.primary) and not urgent_shot and not incoming_ray and (swing_rem > 0 and swing_rem <= 0.18) and not (q.primary and q.primary.wheel)
 		and q.min_tti > 0 and q.min_tti > t_escape + swing_rem + 0.04 + extra_lead
@@ -9544,23 +9624,32 @@ local RANGED_RULE = match_rule(LINEAR_RULES, "ranged_tower_good_linear")
 local function handoff_ranged(source, rule, src, start, ux, uy, speed, t)
 	local named = rule and rule.ability==RANGED_ATTACK
 	if not named and (rule or math.abs(speed-950)>35) then return false end
-	local idx = source=="npc_dota_ranged_clown" and Entity.GetIndex(src)
+	local idx = source=="npc_dota_ranged_clown" and src and Entity.GetIndex(src) or nil
+    local stamp,ambiguous
 	if not idx and (named or not src) then
 		local best = 155^2
 		for _,h in pairs(active) do
 			if h.windup and h.ability_name==RANGED_ATTACK and h.ux*ux+h.uy*uy>0.90
 				and t>=h.launch-0.3 and t<=h.launch+0.2 then
 				local dist=(h.x-start.x)^2+(h.y-start.y)^2
-				if dist<best then best,idx=dist,h.caster_idx end
+				if dist<155^2 and idx and idx~=h.caster_idx then ambiguous=true end
+                if dist<best then best,idx=dist,h.caster_idx end
 			end
 		end
 	end
 	if idx then
 		local id="cast:"..tostring(idx)
-		if active[id] and active[id].ability_name==RANGED_ATTACK then active[id]=nil end
+		local prev=active[id]
+        if prev and prev.ability_name==RANGED_ATTACK then
+            if prev.windup and not ambiguous and math.abs(t-prev.launch)<=0.35
+                and prev.ux*ux+prev.uy*uy>0.90 and (prev.x-start.x)^2+(prev.y-start.y)^2<175^2 then
+                stamp=prev.learn_id
+            end
+            active[id]=nil
+        end
 		cast_seen["shot:"..tostring(idx)]=t
 	end
-	return named or idx~=nil
+	return named or idx~=nil,stamp,stamp and idx or nil
 end
 -- Cover the central line and both outer edges of the 17 degree fan while
 -- the frog winds up. Real missiles take over as soon as the first one spawns.
@@ -9728,8 +9817,11 @@ local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, nam
 	end
 	local whoopie = (previous and previous.whoopie and not rule and math.abs(spd-600)<=22)
 		or whoopie_shot(data.source, rule, start.x, start.y, ux, uy, t, spd)
-	if whoopie then rule = WHOOPIE_RULE
-	elseif handoff_ranged(source,rule,data.source,start,ux,uy,spd,t) then rule=RANGED_RULE end
+	local ranged,stamp,verified
+    if whoopie then rule=WHOOPIE_RULE else
+        ranged,stamp,verified=handoff_ranged(source,rule,data.source,start,ux,uy,spd,t)
+        if ranged then rule=RANGED_RULE end
+    end
 	local fow = data.fowRadius or data.fow_radius
 	local w = (rule and rule.w) or (type(fow)=="number" and fow>=50 and fow<=350 and fow) or 115
 	local range = linear_range(data.distance) or linear_range(data.max_dist) or (rule and rule.d) or 1400
@@ -9775,7 +9867,7 @@ local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, nam
 	end
 	active[id] = {
 		id=id, layer="lin", sh="capsule", handle=data.handle, wheel=rule and rule.wheel,
-		whoopie=whoopie, ranged_shot=rule==RANGED_RULE, barrage=rule and rule.barrage==true, radial_ray=rule and rule.radial_ray,
+		learn_id=stamp,whoopie=whoopie, ranged_shot=rule==RANGED_RULE, barrage=rule and rule.barrage==true, radial_ray=rule and rule.radial_ray,
 		volley=rule and rule.volley, gush=rule and rule.ability==GUSH, guarded=rule and (rule.ability==GUSH or rule.ability=="dark_carnival_sven_automaton_cleave_wave" or rule==RANGED_RULE or rule.volley or rule.whoopie or rule.pat=="hex_shockwave" or rule.ability=="dark_carnival_frogmen_tendrils_of_the_deep" or rule.pat=="mini_rosh_fire" or rule.pat=="chain_frost" or rule.pat=="icicle_bomb" or rule.pat=="lich_icicle"),
 		launch=launch, ox=start.x, oy=start.y, range=range, classified=rule~=nil, pending_wave=pending_wave,
 		t=(rule and rule.t) or TIER_HEAVY, dt=(rule and rule.dt) or "magic",
@@ -9783,7 +9875,7 @@ local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, nam
 		dmax=(rule and rule.dmax) or 750, ability_name=rule and rule.ability,
 		hp_pct=rule and rule.hp_pct, blocked_by_immunity=rule and rule.blocked_by_immunity,
 		x=p.x, y=p.y, z=p.z or 0, ux=ux, uy=uy, vx=vx, vy=vy, spd=spd, dist=dist,
-		w=w, ew=rule and rule.ew, depth=rule and rule.depth, r=w, exact_tti=true, source_idx=data.source and Entity.IsEntity(data.source) and Entity.GetIndex(data.source) or nil,
+		w=w, ew=rule and rule.ew, depth=rule and rule.depth, r=w, exact_tti=true, source_idx=data.source and Entity.IsEntity(data.source) and Entity.GetIndex(data.source) or verified,
 		t0=t, t_hit=0, t_exp=t+math.min(12,dist/spd+0.45), label=whoopie and "whoopie_blast" or short_label(name),
 	}
 end
@@ -11330,6 +11422,7 @@ local function register_cast_hazard(npc, idx, np, anm, kv, in_ch, t)
 			if not known then return false end
 			active[id]={id=id,layer="cast",sh="capsule",windup=true,caster_idx=idx,
 				whoopie=anm==WHOOPIE,ranged_shot=anm==RANGED_ATTACK,guarded=true,bkb=kv.bkb,
+                learn_id=anm==RANGED_ATTACK and ((prev and prev.launch==launch and prev.learn_id) or {}) or nil,
 				x=np.x,y=np.y,z=np.z or 0,ux=fx,uy=fy,dist=kv.d,spd=kv.spd,w=kv.w,
 				t=kv.t,dt=kv.dt,dmax=kv.dmax,launch=launch,t0=launch,t_hit=launch,
 				t_exp=math.min(t+0.18,launch+0.2),exact_tti=false,label=anm==WHOOPIE and "whoopie_blast" or "clown_windup",ability_name=anm,source_idx=idx}
@@ -13126,7 +13219,7 @@ function H.shadow_tick(hero)
 	for i=1,#active_list do
 		local h = active_list[i]
 		local inside,tti = eval_one(h,p.x,p.y,t,hero_hull or 24)
-		if inside then probe(h.id or h,hit_key(h),h.source_idx,t+tti) end
+		if inside then probe(h.learn_id or h.id or h,hit_key(h),h.source_idx,t+tti) end
 	end
 	if #safe_zones>0 and not in_light(p.x,p.y,0) then
 		probe("spotlight","dark_carnival_cogliacci_spotlight",nil,t)
@@ -36460,7 +36553,7 @@ local function stage_step(hero)
 			end
 		end
 		local through_pt=plates.door_through_pt(hero,exit_goal,route.step)
-		local skip_door_clip=finale_phase==3 and dist_exit<=360
+		local skip_door_clip=finale_phase==3 and dist_exit<=360 and not scope.gate_line(exit_goal)
 		run.finale_commit_until=skip_door_clip and (t_now+0.25) or nil
 		if route.phase=="cross" then
 			set_task("backstage","cross")
@@ -36481,7 +36574,7 @@ local function stage_step(hero)
         -- Same destination for pathing and crossing. Only align manually after
         -- a real stall, and retire that fallback if it cannot make progress.
         local eff_exit=path_length(pos,exit_goal)
-        if run.utility and dist_exit<=1350 and not roshan_live and not is_boss_room_now
+        if run.utility and dist_exit<=1350 and not roshan_live and (not is_boss_room_now or scope.gate_line(exit_goal))
             and not shared.dc_dodger_pending and t_now>=(shared.dodge_until or 0)
             and not hero_restricted(hero) and not spot.active then
             local q=plates.recover_entry(route,pos,t_now)
@@ -36603,7 +36696,7 @@ local function stage_step(hero)
 			or (rush_s > 2.5 and eff_exit <= 4200 and hp > 0.32)))
 		-- FINALE phases: 3 always commits at the door; 2 commits from close range regardless of a camp
 		if finale_phase == 3 or (finale_phase == 2 and eff_exit <= 1600 and hp > 0.20)
-            or (run.utility and dist_exit<=1350 and not is_boss_room_now) then direct_commit=true end
+            or (run.utility and dist_exit<=1350 and (not is_boss_room_now or scope.gate_line(exit_goal))) then direct_commit=true end
 		-- Hysteresis: once committed (or mid-wall-detour), don't flap back to combat_step every 0.3s
 		if direct_commit then
 			run.rush_commit_until = t_now + 1.4
@@ -36612,7 +36705,7 @@ local function stage_step(hero)
 		end
 		if direct_commit then
 			sustain(hero)
-			local sprint_only = finale_phase >= 3
+			local sprint_only = finale_phase >= 3 or (dist_exit<=820 and scope.gate_line(exit_goal) and not route.nudge and route.step==0)
 			-- When R'shan is closing in (< 1400u), NEVER stop to cast spells or swing at creeps: pure sprint to backstage!
 			if ui.fight:Get() and #units > 0 and not (roshan_live and roshan_dist < 1400) and not sprint_only then
 				-- Instant/fast spells, shields (Crimson/Pipe), heals on the move
@@ -38074,9 +38167,9 @@ local function selfplay_on_update_body()
     scope.routines.combat_costs.stage=run.encounter
 	fight.kunkka_results(false)
 	fight.largo_results(false)
-	local manual=not ui.enable:Get() and ui.native_dodge:Get() and ui.manual_dodge:Get()
+	local manual=not ui.enable:Get() and ui.v4_enabled() and ui.manual_dodge:Get()
 	if not manual and not combo_held() then release_manual() end
-	if not manual and run._dodger and run._dodger.running and (not ui.enable:Get() or not run.on or not ui.native_dodge:Get()
+	if not manual and run._dodger and run._dodger.running and (not ui.enable:Get() or not run.on or not ui.v4_enabled()
 		or run.in_airlock or (run.manual_until and now() < run.manual_until)) then
 		run._dodger.reset()
 		run._was_dc_dodge = false
@@ -38139,7 +38232,7 @@ local function selfplay_on_update_body()
             run.holding_combo = true
         end
         set_task("paused")
-        if ui.native_dodge:Get() then manual_dodge() end
+        if ui.v4_enabled() then manual_dodge() end
         return
     elseif run.holding_combo then
         run.holding_combo,run.anim,run.swing,run.wd,run.last_move=nil,nil,nil,nil,nil
@@ -38200,7 +38293,7 @@ local function selfplay_on_update_body()
 	if run.interaction then
         if scope.interact.wait(hero,t) then return end
 	end
-	if (not ui.native_dodge:Get() or run.minigame) and run._dodger and run._dodger.running then
+	if (not ui.v4_enabled() or run.minigame) and run._dodger and run._dodger.running then
 		run._dodger.reset()
 		ext.resume_after_dodge(t)
 	end
@@ -38226,7 +38319,7 @@ local function selfplay_on_update_body()
 				ro.enabled,ro.minigame=scope.spell_user_enabled,run.minigame
 			fight.reactive_defense_tick(hero, TAG, false, ro)
 		end
-		if ui.native_dodge:Get() and not run.minigame and not run.in_airlock then
+		if ui.v4_enabled() and not run.minigame and not run.in_airlock then
 			local dd = run._dodger
 			if not dd then dd = use("assets.dc_dodger"); run._dodger = dd end
 			local dctx = run._dctx
@@ -38252,13 +38345,15 @@ local function selfplay_on_update_body()
 			dctx.diff = (spot.diff_cfg and spot.diff_cfg().diff) or 3
 			dctx.attack_range = (NPC.GetAttackRange(hero) or 180) + (NPC.GetAttackRangeBonus(hero) or 0)
 			-- Backstage rush context: bias escapes toward the open door & suppress non-lethal bounces on the doorstep!
-			dctx.rush_door, dctx.exit_x, dctx.exit_y = false, nil, nil
+			dctx.rush_door,dctx.exit_x,dctx.exit_y,dctx.gate=false,nil,nil,nil
 			if (run.backstage_since or run.backstage_event) and backstage_open() and ui.objectives:Get() then
-				local door = run.arrow or run.last_exit_goal or run.exit_last
+				local door = run.arrow or (run.exit_route and run.exit_route.goal) or run.last_exit_goal or run.exit_last
 				if door then
 					dctx.exit_x, dctx.exit_y = door.x, door.y
 					local hpos_d = Entity.GetAbsOrigin(hero)
-					if hpos_d and (door - hpos_d):Length2D() <= 540 and hp_frac(hero) > 0.25
+					local dist=hpos_d and (door-hpos_d):Length2D() or math.huge
+                    if dist<1300 and not run.in_vestibule then dctx.gate=scope.gate_line(door) end
+                    if dist<=540 and (hp_frac(hero)>0.25 or dctx.gate)
 				and not (run.exit_route and run.exit_route.farm_at and not run.exit_route.farm_done) then
 						dctx.rush_door = true
 					end
@@ -38273,7 +38368,7 @@ local function selfplay_on_update_body()
 			end
 			dctx.swing_rem = s_rem
 			-- Sync active kiting intent & vector so dc_dodger steps ALONG our kite route instead of back into mobs!
-			local is_kiting_d = (run.task == "kite") or (shared.kiting_until ~= nil and t < shared.kiting_until)
+			local is_kiting_d = not dctx.gate and ((run.task == "kite") or (shared.kiting_until ~= nil and t < shared.kiting_until))
 			dctx.kiting = is_kiting_d
 			dctx.kite_x, dctx.kite_y = nil, nil
 			if is_kiting_d then
@@ -38289,6 +38384,7 @@ local function selfplay_on_update_body()
 			else
 				dctx.target_x, dctx.target_y = nil, nil
 			end
+            if dctx.gate then dctx.target_x,dctx.target_y=nil,nil end
             local last_walk = run.last_move
             dctx.move_goal = last_walk and last_walk.pos and last_walk.sent_t and t-last_walk.sent_t < 0.65
                 and t>=last_walk.sent_t and last_walk.pos or nil
@@ -38678,8 +38774,9 @@ function selfplay.OnDraw()
 		ext._cam_next = tc + 0.10
 		ext.update_camera(in_m and Heroes.GetLocal() or nil)
 	end
-	if not in_m or not ui.enable:Get() or not ui.status:Get() then return end
-	scope.draw_status(tc)
+    if not in_m or not ui.enable:Get() then return end
+    scope.draw_gate()
+    if ui.status:Get() then scope.draw_status(tc) end
 end
 
 function selfplay.OnGameEnd()
@@ -46143,7 +46240,7 @@ function I.cancel()
 end
 
 local function capture_threat(hero)
-	if run.in_airlock or run.minigame or not ui.native_dodge:Get() then return nil end
+	if run.in_airlock or run.minigame or not ui.v4_enabled() then return nil end
 	local dd=run._dodger or scope.use("assets.dc_dodger")
 	return dd.objective_danger(hero,run._dctx and run._dctx.diff)
 end
@@ -56690,6 +56787,50 @@ local function layout(tc, round, seconds, screen)
 	}
 end
 
+function scope.gate_line(goal)
+    if not goal then return end
+    local x,y=goal.x,goal.y
+    local g=run.threshold
+    if g and g.gx==x and g.gy==y and g.room==run.encounter and g.stage==run.stage_start_at then return g end
+    local ox,oy=math.floor(x/2048)*2048+1024,math.floor(y/2048)*2048+1024
+    local dx,dy=ox-x,oy-y
+    local ux,uy,depth,half
+    if math.abs(math.abs(dx)-407)<6 and math.abs(dy)<6 then
+        ux,uy,depth,half=dx>0 and 1 or -1,0,689.596802,524.84613
+    elseif math.abs(math.abs(dy)-407)<6 and math.abs(dx)<6 then
+        ux,uy,depth,half=0,dy>0 and 1 or -1,696.295532,534.273438
+    else return end
+    g={gx=x,gy=y,x=ox-ux*depth,y=oy-uy*depth,ux=ux,uy=uy,half=half,
+        room=run.encounter,stage=run.stage_start_at}
+    run.threshold=g
+    return g
+end
+function scope.draw_gate()
+    if not run.on or not ui.gate_line:Get() or run.in_airlock or run.minigame
+        or not (run.backstage_since or run.backstage_event or run.backstage_open) then return end
+    local r=run.exit_route
+    local goal=run.arrow or (r and r.goal) or run.last_exit_goal or run.exit_last
+    local g=scope.gate_line(goal)
+    if not g then return end
+    local hero=Heroes.GetLocal()
+    if not hero or not Entity.IsAlive(hero) then return end
+    local p=Entity.GetAbsOrigin(hero)
+    if not p or (p.x-g.x)^2+(p.y-g.y)^2>2350^2 then return end
+    local z=(p.z or 0)+12
+    local a,va=Render.WorldToScreen(Vector(g.x+g.uy*184,g.y-g.ux*184,z))
+    local b,vb=Render.WorldToScreen(Vector(g.x-g.uy*184,g.y+g.ux*184,z))
+    if not (a and b and (va or vb)) then return end
+    Render.Line(a,b,colors.surface,6)
+    Render.Line(a,b,colors.active,3)
+    Render.FilledCircle(a,4,colors.active)
+    Render.FilledCircle(b,4,colors.active)
+    if font then
+        local c=Vec2((a.x+b.x)*0.5-43,(a.y+b.y)*0.5-21)
+        Render.FilledRect(Vec2(c.x-5,c.y-2),Vec2(c.x+93,c.y+15),colors.surface,4)
+        Render.Text(font,12,ru and "Вход за кулисы" or "Backstage",c,colors.active)
+    end
+end
+
 function scope.draw_status(tc)
 	local dc = run._draw_c
 	if not dc or tc >= dc.next_read or dc.task ~= run.task or dc.detail ~= run.detail or dc.on ~= run.on then
@@ -56796,13 +56937,18 @@ return function(scope)
                     n=n+1
                     assert(n<=16 and type(k)=="string" and #k<=96 and type(v)=="number" and v>=0 and v<=4 and v%1==0)
                 end
-                local d=r.last_death
-                if d then
+                local function validate_death(d)
+                    if not d then return end
                     assert(type(d)=="table")
                     for _,k in ipairs({"room","source","task","ability"}) do assert(d[k]==nil or type(d[k])=="string") end
-                    for _,k in ipairs({"x","y","damage","main_damage"}) do
+                    for _,k in ipairs({"x","y","damage","main_damage","blocked","nearby","v4_ms","v4_dist","v4_goal"}) do
                         assert(d[k]==nil or (type(d[k])=="number" and math.abs(d[k])<1e12 and d[k]%1==0))
                     end
+                end
+                validate_death(r.last_death)
+                if r.losses then
+                    assert(type(r.losses)=="table" and #r.losses<=4)
+                    for _,d in ipairs(r.losses) do validate_death(d) end
                 end
                 if r.last_hit then assert(type(r.last_hit)=="table") end
                 local function valid(p)
@@ -56938,7 +57084,13 @@ return function(scope)
     local function reset_events()
         head,used=0,0
         scene.t,scene.clean,scene.last_hit,scene.next_loss=nil,nil,nil,nil
-        E.last_order=nil
+        E.last_order,scene.move=nil,nil
+    end
+    function E.moved(h,t,x,y,p)
+        if not alive or not run.dodge_ai or stage~=run.stage_start_at or room~=run.encounter then return end
+        scene.move,scene.ox,scene.oy=t,x,y
+        scene.tx,scene.ty=p.x,p.y
+        scene.skill=type(h.ability_name)=="string" and h.ability_name or nil
     end
     local function change()
         if db and readable and hero_id then
@@ -57021,6 +57173,20 @@ return function(scope)
         where(b,pos)
         b.at,b.damage,b.source,b.ability=floor(t*100)/100,h.damage,h.source,h.ability
         b.task=run.task or "unknown"
+        b.v4_ms,b.v4_dist,b.v4_goal,b.v4_skill,b.v4_state,b.v4_reason=nil,nil,nil,nil,nil,nil
+        if run.dodge_ai then
+            local dd=run._dodger
+            if dd then
+                b.v4_state=type(dd.state)=="string" and dd.state or nil
+                b.v4_reason=type(dd.last_reason)=="string" and dd.last_reason:sub(1,80) or nil
+            end
+            if pos and scene.move and t>=scene.move and t-scene.move<=1.5 then
+                b.v4_ms=floor((t-scene.move)*1000+0.5)
+                b.v4_dist=floor(math.sqrt((pos.x-scene.ox)^2+(pos.y-scene.oy)^2)+0.5)
+                b.v4_goal=floor(math.sqrt((scene.tx-scene.ox)^2+(scene.ty-scene.oy)^2)+0.5)
+                b.v4_skill=scene.skill
+            end
+        end
         b.blocked,b.nearby=nil,nil
         if recent(t) then
             b.nearby,b.blocked=scene.n,scene.blocked
@@ -57034,6 +57200,21 @@ return function(scope)
         report.hits=min(999999999,report.hits+1)
         change()
     end
+    local function fatal_skill(d)
+        if not (d and d.dodge and d.ability and d.ability~="unknown" and d.source and d.source~="unknown"
+            and (d.main_damage or 0)>=80 and d.main_damage*2>=(d.damage or 0)) then return end
+        return d.ability
+    end
+    local function fatal_margin(name)
+        if not report or not name then return 0 end
+        local n=fatal_skill(report.last_death)==name and 1 or 0
+        if report.losses then
+            for i=1,#report.losses do
+                if fatal_skill(report.losses[i])==name then n=n+1 end
+            end
+        end
+        return min(3,n)*6
+    end
     local function loss(t)
         if not report then return end
         local b={at=floor(t*100)/100,task=run.task or "unknown",damage=0,
@@ -57041,6 +57222,8 @@ return function(scope)
         local h=report.last_hit
         if used>0 and h and h.room==run.encounter and h.x and t>=h.at and t-h.at<=0.35 then
             b.room,b.x,b.y,b.map,b.local_x,b.local_y=h.room,h.x,h.y,h.map,h.local_x,h.local_y
+            b.v4_ms,b.v4_dist,b.v4_goal=h.v4_ms,h.v4_dist,h.v4_goal
+            b.v4_skill,b.v4_state,b.v4_reason=h.v4_skill,h.v4_state,h.v4_reason
         else
             local ok,pos=pcall(Entity.GetAbsOrigin,actor)
             where(b,ok and pos or nil)
@@ -57080,6 +57263,12 @@ return function(scope)
             end
         end
         report.deaths=min(999999999,report.deaths+1)
+        if report.last_death then
+            local list=report.losses or {}
+            table.insert(list,1,report.last_death)
+            list[5]=nil
+            report.losses=list
+        end
         report.last_death=b
         change()
     end
@@ -57189,9 +57378,15 @@ return function(scope)
         end
     end
     function E.buffer(h)
-        if trained==0 or not alive or not run.dodge_ai then return 0 end
+        if not alive or not run.dodge_ai then return 0 end
         local k=family(h)
-        return k and (clearance[k]*12+max(0,((report and report.spells[h.ability_name]) or 0)-1)*6) or 0
+        if not k then return 0 end
+        local learned=max(0,((report and report.spells[h.ability_name]) or 0)-1)*6
+        return clearance[k]*12+max(learned,fatal_margin(h.ability_name))
+    end
+    function E.wheel_margin()
+        if alive and run.dodge_ai then return fatal_margin("dark_carnival_cogliacci_wheel_of_wonder") end
+        return 0
     end
     function E.lead(h)
         if not alive or not run.dodge_ai or not family(h) or not report then return 0 end
@@ -57205,11 +57400,12 @@ return function(scope)
     end
     function E.sent(h,t,hero,waiting,ignored)
         if not alive or not run.dodge_ai or run.in_airlock or run.minigame then return end
+        if not h then return end
         local k=family(h)
         if not k or not h.id or hero~=actor or room~=run.encounter or stage~=run.stage_start_at then return end
         for i=1,6 do
             local p=pending[i]
-            if p.id==h.id and p.name==h.ability_name and p.hero==hero and t>=p.at and t-p.at<2.5 then
+            if p.id==(h.learn_id or h.id) and p.name==h.ability_name and p.hero==hero and t>=p.at and t-p.at<2.5 then
                 if not ignored then
                     if p.ignored then p.waiting=waiting==true end
                     p.ignored=false
@@ -57220,7 +57416,7 @@ return function(scope)
         end
         slot=slot%6+1
         local p=pending[slot]
-        p.at,p.id,p.name,p.kind,p.hero,p.source,p.used=t,h.id,h.ability_name,k,hero,h.source_idx,false
+        p.at,p.id,p.name,p.kind,p.hero,p.source,p.used=t,h.learn_id or h.id,h.ability_name,k,hero,h.source_idx,false
         p.waiting,p.ignored=waiting==true,ignored==true
         scope.shared.dc_feedback=E
     end
@@ -57247,7 +57443,7 @@ return function(scope)
     end
     local function present()
         if ui.show_experience then
-            ui.show_experience(E.episodes,E.deaths,E.last,readable and root~="" and not failed,queued or dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact,report)
+            ui.show_experience(E.episodes,E.deaths,E.last,readable and root~="" and not failed,queued or dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact,report,fatal_margin(report and fatal_skill(report.last_death)))
         end
     end
     function E.cancel()
@@ -57318,14 +57514,23 @@ return function(scope)
             report=(db and db.lessons and key and db.lessons[key]) or {hits=0,deaths=0,caution=0,spells={}}
         end
         actor,room,stage=hero,run.encounter,run.stage_start_at
-        run.dodge_ai=ui.ai_dodge:Get() and ui.native_dodge:Get()
+        run.dodge_ai=ui.ai_dodge:Get()
         alive=true
         last_ui=nil
         present()
     end
     -- One lifetime per controlled hero and combat room. V4 can run without the combat planner.
+    function E.stop_dodge()
+        if not run.dodge_ai then return end
+        run.dodge_ai=false
+        scene.move=nil
+        run.contact=nil
+        if run._dctx then run._dctx.feedback=nil end
+        if scope.shared.dc_feedback==E then scope.shared.dc_feedback=nil end
+        for i=1,6 do pending[i].id,pending[i].hero=nil,nil end
+    end
     function E.tick(hero,t,combat)
-        local dodge=ui.ai_dodge:Get() and ui.native_dodge:Get()
+        local dodge=ui.ai_dodge:Get()
         if not (combat or dodge) or run.in_airlock or run.minigame then
             if alive then E.cancel() end
             return
@@ -57830,10 +58035,28 @@ do
         changed()
         switched()
     end)
-    ui.ai_dodge:SetCallback(function()
+    -- Each switch owns its own setting. Both off means that V4 yields control.
+    local syncing=false
+    local prev_ai=ui.ai_dodge:Get()
+    local function sync_dodge(ai_changed)
+        if syncing then return end
+        syncing=true
+        local ai=ui.ai_dodge:Get()
+        if ai_changed then
+            if ai and ui.native_dodge:Get() then ui.native_dodge:Set(false)
+            elseif not ai and prev_ai and not ui.native_dodge:Get() then ui.native_dodge:Set(true) end
+        elseif ui.native_dodge:Get() and ai then
+            ui.ai_dodge:Set(false)
+        end
+        prev_ai=ui.ai_dodge:Get()
+        syncing=false
         run.next_think=0
+        if not prev_ai then scope.experience.stop_dodge() end
         switched()
-    end)
+    end
+    if prev_ai and ui.native_dodge:Get() then ui.native_dodge:Set(false) end
+    ui.ai_dodge:SetCallback(function() sync_dodge(true) end)
+    ui.native_dodge:SetCallback(function() sync_dodge(false) end)
     spot.pause_style(ui.enable:Get() and "waiting" or "off")
 
     local function supported(hero)
@@ -58321,6 +58544,10 @@ do
 	ui.lock_camera = switch(main, "Lock Camera on Hero", true, "\u{f030}", S.lock_camera, S.lock_camera_tip)
 	ui.status = switch(main, "Show Status", true, "\u{f108}", S.status, S.status_tip)
 	local display = ui.status:Gear("Status Settings")
+    ui.gate_line=switch(display,"Backstage threshold",true,"\u{f52b}",
+        PAGES.is_ru and "Линия входа за кулисы" or "Backstage entry line",
+        PAGES.is_ru and "Ориентир в открытом проходе.\nПоказан по геометрии карты.\nУрон может пройти до входа."
+        or "Open entrance guide from map data.\nDamage can still land before entry.")
 	ui.show_round = switch(display, "Show Round", true, "\u{f024}",
 		PAGES.is_ru and "Номер этапа" or "Round number",
 		PAGES.is_ru and "Показывать текущий этап слева от действия." or "Show the current round beside the action.")
@@ -58350,12 +58577,12 @@ do
     legacy:Visible(false)
     ui.ai_fight=switch(tasks,"Adaptive Combat AI",prior==4,"\u{f71d}",
         PAGES.is_ru and "Адаптивный бой" or "Adaptive combat",
-        PAGES.is_ru and "Самостоятельно оценивает атаки, отход и риск окружения. Учится на уроне и исходах решений. При отключении возвращается выбранный стиль боя."
-        or "Learns attack timing and escape choices from damage and outcomes. Turn off to use the selected base style.")
+        PAGES.is_ru and "Выбирает цель, удар или отход.\nУчится на уроне и смертях.\nНужны «Способности героя»."
+        or "Chooses targets, hits and retreats.\nLearns from damage and deaths.\nRequires Hero abilities.")
     ui.ai_dodge=switch(tasks,"Adaptive Dodge AI",prior==4,"\u{f3ed}",
         PAGES.is_ru and "Адаптивный доджер V4" or "Adaptive dodger V4",
-        PAGES.is_ru and "Для автоигры включите «Встроенное уклонение v4». Учится раньше отходить от способностей. Для обучения на обычных ударах включите «Способности героя». При отключении остаётся обычный V4."
-        or "Requires Native Dodger V4. Learns spell margins and melee timing during autoplay. Turn off to keep standard V4.")
+        PAGES.is_ru and "Учится уклоняться в автоигре.\nЗаменяет обычный V4.\nВыключите, чтобы вернуть V4."
+        or "Learns during autoplay.\nReplaces standard V4.\nTurn off to restore standard V4.")
     local base={modes[1],modes[2],modes[3],PAGES.is_ru and "Автовыбор стиля" or "Auto-select style"}
     ui.fight_style=tasks:Find("Base Combat Style") or tasks:Combo("Base Combat Style",base,
         type(prior)=="number" and prior>=0 and prior<4 and prior or 1)
@@ -58363,24 +58590,24 @@ do
     ui.fight_style:Visible(not ui.ai_fight:Get())
     local ru = PAGES.is_ru
     local tips = ru and {
-        "Раньше отходит от толпы и бережёт дорогие заклинания. Сразу идёт к выходу, без добивания.",
-        "Держит обычную дистанцию. Если включён фарм у выхода, может добивать врагов до 10 секунд.",
-        "Сближается со слабыми группами при высоком здоровье. Если включён фарм у выхода, может задержаться до 25 секунд.",
-        "Сам выбирает один из трёх стилей. Учитывает здоровье, ману, полученный урон, врагов, союзников и сложность. При угрозе отходит раньше.",
-        "Самостоятельный режим без переключения пресетов. Сравнивает атаку, отход и смену позиции. Прогнозирует движение врагов до 2 секунд. Уклонение V4 имеет приоритет. Учится по урону, отходам и смертям отдельно для каждого героя."
+        "Раньше отходит. Бережёт ману.",
+        "Держит дистанцию. Фарм до 10 с.",
+        "Сближается. Фарм до 25 с.",
+        "Выбирает один из трёх стилей.",
+        "Сравнивает атаку и пути отхода.\nПрогнозирует движение на 2 с.\nУчится отдельно за каждого героя."
     } or {
-        "Backs away from crowds earlier and saves expensive spells. Skips farming at the exit.",
-        "Uses normal spacing. Can farm at the exit for up to 10 seconds if enabled.",
-        "Closes in on weak groups at high health. Can farm at the exit for up to 25 seconds if enabled.",
-        "Chooses among the other three styles based on health, mana, recent damage, enemies, allies and difficulty.",
-        "Independent of presets. Scores attacks, kiting and escape routes using up to two seconds of enemy motion. V4 takes priority. Learns from damage, movement and deaths per hero."
+        "Retreats early. Saves mana.",
+        "Keeps range. Farms up to 10 s.",
+        "Closes in. Farms up to 25 s.",
+        "Selects one of three styles.",
+        "Compares attacks and escape routes.\nLooks ahead up to 2 s.\nLearns per hero."
     }
     local hints = ru and {
         "Раньше отходит, бережёт ману",
         "Обычная дистанция и темп боя",
         "Сближается со слабыми врагами",
         "Меняет тактику по ситуации",
-        "Прогнозирует угрозы и пути отхода"
+        "Выбирает удар или отход"
     } or {
         "Retreats earlier and saves mana",
         "Normal spacing and pace",
@@ -58403,7 +58630,7 @@ do
         recovery="Recovering", pending="Selection saved"
     }
     local all = {}
-    for i,name in ipairs(base) do all[i] = name.." — "..tips[i] end
+    for i,name in ipairs(base) do all[i] = name.."\n"..tips[i] end
     ui.fight_style:ToolTip(table.concat(all,"\n\n"))
     local detail = tasks:Find("Combat style description") or tasks:Label("Combat style description")
     local state = tasks:Find("Combat style status") or tasks:Label("Combat style status")
@@ -58421,75 +58648,82 @@ do
         end
         local name=r.name:match("[^/]+$") or r.id
         atlas:ForceLocalization((ru and "Карта · " or "Map · ")..name)
-        atlas:ToolTip(string.format(ru and "Совпало деревьев %d из %d. Возможные точки появления врагов — %d, ящиков — %d. Реальное появление зависит от волны."
-            or "Matched %d of %d trees. Possible spawn points for enemies and crates — %d and %d. Actual spawns depend on the wave.",
+        atlas:ToolTip(string.format(ru and "Деревья — %d из %d\nТочки врагов — %d\nТочки ящиков — %d\nЗависят от волны."
+            or "Trees · %d of %d\nEnemy spots · %d\nCrate spots · %d\nSpawns depend on wave.",
             r.matches,#r.xy//2,#r.spawns//2,#r.boxes//2))
     end
     ui.atlas_status(nil)
     atlas:Visible(false)
     local exp=tasks:Find("Combat style experience") or tasks:Label("Combat style experience")
-    exp:ForceLocalization(ru and "Опыт · ожидание героя" or "Experience · awaiting hero")
+    local evade=tasks:Find("Dodge experience") or tasks:Label("Dodge experience")
+    local after=tasks:Find("Latest death") or tasks:Label("Latest death")
+    local function text(r,e) return ru and r or e end
+    exp:ForceLocalization(text("Бой · ожидание героя","Combat · awaiting hero"))
+    evade:ForceLocalization(text("V4 · ожидание героя","V4 · awaiting hero"))
+    after:ForceLocalization(text("Смерти · нет данных","Deaths · no data"))
     function ui.learning_visible()
-        exp:Visible(ui.ai_fight:Get() or ui.ai_dodge:Get())
+        exp:Visible(ui.ai_fight:Get())
+        evade:Visible(ui.ai_dodge:Get())
+        after:Visible(ui.ai_fight:Get() or ui.ai_dodge:Get())
     end
     ui.learning_visible()
     local labels=ru and {"атака","смена позиции","отход","прорыв"} or {"attack","kite","retreat","breakout"}
-    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps,contact,report)
-        local flag=not persistent and (ru and " · в памяти" or " · session") or pending and " *" or ""
-        local label=string.format(ru and "Бой · %d   V4 · %d%s" or "Combat · %d   V4 · %d%s",n,(trained or 0)+(contact and contact.hits or 0),flag)
-        exp:ForceLocalization(label)
-        if report and report.last_death and report.last_death.combat==false then last=0 end
-        local name=labels[last] or (ru and "нет данных" or "unknown")
-        if last and last>0 and zone and zone>0 then
-            local group=(zone-1)%3
-            local crowd=group==0 and "1–2" or group==1 and "3–5" or "6+"
-            local closed=(zone-1)%6>=3
-            name=name..string.format(ru and " при %d%% здоровья, врагов %s" or " at %d%% HP, enemies %s",hp,crowd)
-            if closed then name=name..(ru and ", мало путей отхода" or ", few escape routes") end
-        end
-        local note=""
-        if trained and trained>0 and steps then
-            note=string.format(ru and "\nV4 учёл попаданий при уклонении — %d. Запас для снарядов, лучей, кругов и зон — %d / %d / %d / %d."
-                or "\nV4 matched hits while dodging: %d. Margins for projectiles, beams, circles and zones: %d / %d / %d / %d.",
-                trained,12*steps[1],12*steps[2],12*steps[3],12*steps[4])
-        end
-        if contact then
-            note=note..string.format(ru and "\nБлижний бой · учтено попаданий %d. Запас на отход от одного врага +%d мс, от группы +%d мс."
-                or "\nMelee hits matched %d. Extra lead time against one enemy +%d ms, against a group +%d ms.",
-                contact.hits,25*contact.level[1],25*contact.level[2])
-            if not contact.valid then note=note..(ru and " Только этот сеанс." or " Session only.") end
-        end
-        if report then
-            note=note..string.format(ru and "\nРешений боя %d. Попаданий с обучением V4 — %d. Смертей в боевом ИИ — %d.\nС момента разделения режимов учтено ударов %d, смертей %d. Осторожность в толпе %d/6."
-                or "\nCombat samples %d. V4 matched hits %d. Combat AI deaths %d.\nSince the split: damage events %d, deaths %d. Crowd caution %d/6.",
-                n,(trained or 0)+(contact and contact.hits or 0),deaths,report.hits,report.deaths,report.caution)
-            local d=report.last_death
-            if d then
-                local cause=d.ability and d.ability~="unknown" and d.ability or d.source or "unknown"
-                note=note..string.format(ru and "\nПоследняя смерть · %s (%d, %d), %s. Основной урон за 4 с — %s (%d из %d)."
-                    or "\nLast death · %s (%d, %d), %s. Main damage in 4 s — %s (%d of %d).",
-                    d.room or "?",d.x or 0,d.y or 0,d.task or "?",cause,d.main_damage or 0,d.damage or 0)
-                if d.trap then
-                    note=note..(ru and " При преследовании ИИ снижает приоритет пути к этому месту." or " Routes toward this spot are less attractive during pursuit.")
-                elseif d.crowd then
-                    note=note..(ru and " Учтён риск окружения." or " Crowd risk factored in.")
-                end
-            end
-            local k=report.last_spell
-            local hits=k and report.spells[k]
-            if hits then
-                note=note..string.format(ru and "\nV4 · %s, %s. Запас времени +%d мс, дополнительная дистанция +%d."
-                    or "\nV4 · %s, %s. Extra time +%d ms, extra distance +%d.",
-                    k,report.ignored and (ru and "опасность недооценена" or "risk underestimated") or report.waited and (ru and "во время ожидания" or "while waiting") or (ru and "после шага" or "after moving"),
-                    hits*30,math.max(0,hits-1)*6)
-            end
-        end
-        if ui.ai_dodge:Get() and ui.native_dodge and not ui.native_dodge:Get() then
-            note=note..(ru and "\nОбучение уклонению приостановлено. Встроенное уклонение v4 выключено." or "\nLearning paused. Native V4 is off.")
-        end
-        exp:ToolTip((ru and ("Опыт героя хранится в assets/data/ai_db.json. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
-            or ("Hero experience is stored in assets/data/ai_db.json. Last action before death — "..name..". * Pending save at a break, death or match end."))..note)
+    local function short(key)
+        if not key or key=="unknown" then return text("нет данных","unknown") end
+        if key=="ranged_clown_attack" then return text("выстрел клоуна","clown shot") end
+        if key=="giant_clown_melee_smash" then return text("удар гиганта","giant smash") end
+        local v=key:gsub("^npc_dota_",""):gsub("^dark_carnival_",""):gsub("_"," ")
+        return #v>33 and "…"..v:sub(-32) or v
     end
+    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps,contact,report,margin)
+        local flag=not persistent and text(" · в памяти"," · session") or pending and " *" or ""
+        local storage=not persistent and text("Запись недоступна","Cannot save")
+            or pending and text("* Запись в ближайшем перерыве","* Saving at next break")
+            or text("Сохранено в ai_db.json","Saved to ai_db.json")
+        exp:ForceLocalization(string.format(text("Решения в бою · %d%s","Combat · %d decisions%s"),n,flag))
+        local d=report and report.last_death
+        local name=labels[last] or text("нет данных","unknown")
+        local note=string.format(text("Смертей в боевом ИИ — %d\nОсторожность в толпе — %d/6","Combat AI deaths · %d\nCrowd caution · %d/6"),deaths,report and report.caution or 0)
+        if last and last>0 and zone and zone>0 and not (d and d.combat==false) then
+            local group=(zone-1)%3
+            note=note..string.format(text("\nПеред смертью — %s\nЗдоровье %d%%, врагов %s","\nLast action · %s\nHP %d%%, enemies %s"),name,hp,group==0 and "1–2" or group==1 and "3–5" or "6+")
+            if (zone-1)%6>=3 then note=note..text("\nМало путей отхода","\nFew escape routes") end
+        end
+        exp:ToolTip(note.."\n"..storage)
+        local melee=contact and contact.hits or 0
+        evade:ForceLocalization(string.format(text("Попадания V4 · %d%s","V4 · %d hits%s"),(trained or 0)+melee,flag))
+        note=string.format(text("Удары — %d, способности — %d","Melee · %d, skills · %d"),melee,trained or 0)
+        if contact then
+            note=note..string.format(text("\nОт одного врага +%d мс\nОт группы +%d мс","\nSingle foe +%d ms\nGroup +%d ms"),25*contact.level[1],25*contact.level[2])
+        end
+        if steps then
+            note=note..string.format(text("\nСнаряды +%d, лучи +%d\nКруги +%d, зоны +%d","\nShots +%d, beams +%d\nCircles +%d, zones +%d"),12*steps[1],12*steps[2],12*steps[3],12*steps[4])
+        end
+        local k=report and report.last_spell
+        local hits=k and report.spells[k]
+        if hits then
+            local reason=report.ignored and text("недооценка","underestimated") or report.waited and text("во время ожидания","while waiting") or text("после шага","after moving")
+            note=note..string.format(text("\n%s\n%s · +%d мс, +%d ед.","\n%s\n%s · +%d ms, +%d u."),short(k),reason,hits*30,math.max(0,hits-1)*6)
+        end
+        evade:ToolTip(note.."\n"..storage)
+        after:ForceLocalization(string.format(text("Смерти · %d   Попадания · %d","Deaths · %d   Hits · %d"),report and report.deaths or 0,report and report.hits or 0))
+        note=text("Учёт с версии 3.8.75","Tracked since 3.8.75")
+        if d then
+            local cause=d.ability and d.ability~="unknown" and d.ability or d.source
+            note=string.format(text("Последняя смерть\n%s\n%s\nУрон за 4 с — %d из %d","Last death\n%s\n%s\nDamage in 4 s · %d of %d"),short(d.room),short(cause),d.main_damage or 0,d.damage or 0)
+            if d.x and d.y then note=note..string.format("\nX %d   Y %d",d.x,d.y) end
+            if d.nearby and d.blocked then
+                note=note..string.format(text("\nРядом %d, закрыто %d/12","\nNearby %d, blocked %d/12"),d.nearby,d.blocked)
+            end
+            if d.v4_ms and d.v4_dist and d.v4_goal then
+                note=note..string.format(text("\nПосле приказа V4 · %d мс\nСмещение %d, цель в %d ед.","\nV4 order · %d ms ago\nMoved %d, target at %d u."),d.v4_ms,d.v4_dist,d.v4_goal)
+            end
+            if d.trap then note=note..text("\nЗапомнил опасную точку","\nDanger spot saved") end
+            if margin and margin>0 then note=note..string.format(text("\nЗапас V4 при распознавании +%d","\nV4 margin if detected +%d"),margin) end
+        end
+        after:ToolTip(note)
+    end
+
     function ui.show_style(choice,active,reason,action)
         if selected == choice and current == active and why == reason and shown_action == action then return end
         if selected ~= choice then
@@ -58583,14 +58817,14 @@ end
 
 	ui.yield_manual = switch(compat_g, "Yield to Manual Clicks", true, "\u{f245}", S.yield_manual, S.yield_manual_tip)
 	ui.native_dodge = switch(compat_g, "Native Dodger", true, "\u{f3ed}",
-		ru and "Встроенное уклонение v4" or "Native Dodger v4",
-		ru and "Отключите для управления уклонением через Umbrella. Задержка задаёт время ожидания после внешнего приказа."
-			or "Turn off to let Umbrella dodge. Dodge Yield controls how long to wait after an external order.")
-
-	shared.auto_dodge_v4=ui.native_dodge
+        ru and "Встроенное уклонение V4" or "Native Dodger V4",
+        ru and "Обычное уклонение без обучения.\nВключение отключит адаптивный V4.\nМожно выключить оба режима."
+            or "Standard V4 without learning.\nEnabling turns off adaptive V4.\nBoth modes can be turned off.")
+    function ui.v4_enabled() return ui.ai_dodge:Get() or ui.native_dodge:Get() end
+    shared.auto_dodge_v4={Get=ui.v4_enabled}
 	ui.manual_dodge=switch(compat_g, "Dodge Without Autoplay", false, "\u{f3ed}",
 		ru and "Уклонение при ручной игре" or "Dodge without autoplay",
-		ru and "При выключенной автоигре работает только уклонение v4. Включите встроенное уклонение выше." or "Run only Dodger v4 while autoplay is off. Requires Native Dodger v4.")
+		ru and "Нужен любой из режимов V4.\nВ ручной игре опыт не пишется." or "Requires either V4 mode.\nManual play does not train V4.")
 	ui.manual_saves=switch(compat_g, "Manual Dodge Items", false, "\u{f132}",
 		ru and "Защитные предметы при ручной игре" or "Defensive items in manual play",
 		ru and "Разрешить доджеру использовать защитные предметы при ручной игре." or "Allow the manual dodger to use defensive items.")
