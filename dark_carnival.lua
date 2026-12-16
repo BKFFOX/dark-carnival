@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.70"
+local DC_VERSION = "3.8.71"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -36004,6 +36004,80 @@ end
 -- A closed Survive gate is a deadline, not a waypoint for empty waves.
 -- Reserve a little extra time for a detour without pinning the hero to
 -- the gate on a stale or unusually long cached path.
+-- Work in the doorway's local coordinates. Align on the room side first.
+function plates.entry_point(r,pos,t)
+    local g=r.goal
+    local x,y=pos.x-g.x,pos.y-g.y
+    local depth=x*r.ux+y*r.uy
+    local side=y*r.ux-x*r.uy
+    if depth>=-70 or x*x+y*y>1350^2 then r.align=nil;return end
+    local a=r.align
+    if not a or t<a.t or t-a.t>0.85 then
+        a={lane=0,t=t}
+        r.align=a
+    end
+    a.t=t
+    if a.pause and t<a.pause then return end
+    if a.pt then
+        local d=(pos-a.pt):Length2D()
+        if d<54 or (a.center and math.abs(side)<72) then
+            a.pt=nil
+            if a.reset then a.lane=0;r.bend=nil end
+        else
+            if d<a.best-20 then a.best,a.since=d,t end
+            if t-a.since<0.44 then return a.pt end
+            a.pt=nil
+            a.lane=a.lane+1
+            r.bend,r.retry_bend=nil,t+1.15
+            run.path,run.walk_direct,run.walk_detour,run.last_move=nil,nil,nil,nil
+        end
+    end
+    local function point(f,s)
+        return Vector(g.x+r.ux*f-r.uy*s,g.y+r.uy*f+r.ux*s,pos.z)
+    end
+    local function accept(q,center,reset)
+        local d=(q-pos):Length2D()
+        if d<55 or not plates.grid_ok(q.x,q.y,pos.z) or not plates.clear_line_wide(pos,q,23) then return end
+        a.pt,a.best,a.since,a.center,a.reset=q,d,t,center,reset
+        return q
+    end
+    if a.lane==0 then
+        if math.abs(side)>85 then
+            local q=accept(point(math.min(depth,-525),0),true,false)
+            if q then return q end
+        else
+            local q=accept(point(110,0),false,false)
+            if q then return q end
+            return
+        end
+        a.lane=1
+    end
+    local sign=side>=0 and 1 or -1
+    while a.lane<=3 do
+        local j=a.lane
+        local q=accept(point(depth-120*j,side-sign*(j==1 and 165 or j==2 and 0 or -90)),false,true)
+        if q then return q end
+        a.lane=j+1
+    end
+    a.pause,a.lane=t+0.9,0
+end
+
+function plates.wait_lane(pos,exit,left,travel,pressure)
+    if left<=math.max(5,travel+2) or not pressure then return end
+    local base=run.stage_start_pos or run.safe
+    if not base then return end
+    local dx,dy=base.x-exit.x,base.y-exit.y
+    local len=math.sqrt(dx*dx+dy*dy)
+    if len<900 then return end
+    dx,dy=dx/len,dy/len
+    local x,y=pos.x-exit.x,pos.y-exit.y
+    local depth=x*dx+y*dy
+    if depth>1160 or x*x+y*y>1650^2 then return end
+    local side=y*dx-x*dy
+    local offset=math.max(-340,math.min(340,side))
+    return Vector(exit.x+dx*1430-dy*offset,exit.y+dy*1430+dx*offset,pos.z)
+end
+
 function plates.round_priority()
     local p=run.round_plan
     return run.utility and ui.objectives:Get() and (backstage_open() or
@@ -36240,6 +36314,17 @@ local function stage_step(hero)
 		run.last_exit_goal=exit_goal
 		local rush_s=t_now-run.backstage_since
 		local dist_exit=(exit_goal-pos):Length2D()
+        if run.utility and route.phase=="approach" and dist_exit<=1350 and enc_c:find("^combat_")
+            and not is_boss_room_now and not shared.dc_dodger_pending and t_now>=(shared.dodge_until or 0)
+            and not NPC.IsStunned(hero) and not NPC.HasState(hero,Enum.ModifierState.MODIFIER_STATE_ROOTED)
+            and not fight.busy(hero) and not spot.active then
+            local q=plates.entry_point(route,pos,t_now)
+            if q then
+                set_task("backstage")
+                move_to(q,false)
+                return true
+            end
+        end
         if run.utility and finale_phase~=3 and route.phase=="approach" and not is_boss_room_now and (not roshan_live or roshan_dist>1000) and ui.fight:Get()
             and scope.gate_escape(hero,pos,fight.enemies(hero,pos,1050),t_now,exit_goal,hp_frac(hero),t_now<(route.escape_until or 0)) then return true end
 		if not route.farm_done and (route.farm_at or (dist_exit<=700 and roshan_live)) then
@@ -36588,6 +36673,14 @@ local function stage_step(hero)
 			local flood = flood_raw or (run.exit_commit_until ~= nil)
             if run.utility then
                 local advance=plates.round_update(t_fl,eff_d,left,travel,in_danger)
+                local away=plates.wait_lane(pos,exit,left,travel,overwhelmed or cw>=4)
+                if away then
+                    if scope.gate_escape(hero,pos,units,t_fl,away,hp_now,true) then return true end
+                    if combat_step(hero,units,waypoint(pos,away) or away,1.8,nil,away,false,nil,away) then return true end
+                    set_task("kite")
+                    walk_to(away,false)
+                    return true
+                end
                 if eff_d<2100 and left>2 and #units>=3 and scope.gate_escape(hero,pos,units,t_fl,hold,hp_now,false) then return true end
                 if advance and free_wave then
                     local aim=waypoint(pos,hold) or hold
