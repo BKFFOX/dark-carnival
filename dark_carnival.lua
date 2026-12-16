@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.69"
+local DC_VERSION = "3.8.70"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -36004,6 +36004,22 @@ end
 -- A closed Survive gate is a deadline, not a waypoint for empty waves.
 -- Reserve a little extra time for a detour without pinning the hero to
 -- the gate on a stale or unusually long cached path.
+function plates.round_priority()
+    local p=run.round_plan
+    return run.utility and ui.objectives:Get() and (backstage_open() or
+        (p and p.room==run.encounter and p.stage==run.stage_start_at and now()>=p.t and now()-p.t<1 and p.busy))
+end
+function plates.round_update(t,d,left,travel,danger)
+    local p=run.round_plan
+    if not p or p.room~=run.encounter or p.stage~=run.stage_start_at or t<p.t then
+        p={room=run.encounter,stage=run.stage_start_at}
+        run.round_plan=p
+    end
+    p.t=t
+    p.advance=d>(p.advance and 1250 or 1900)
+    p.busy=p.advance or danger or left<=travel+17 or d<950
+    return p.advance
+end
 function plates.exit_window(left,travel,buf)
 	if not left then return false end
 	local hold=run.hold
@@ -36224,6 +36240,8 @@ local function stage_step(hero)
 		run.last_exit_goal=exit_goal
 		local rush_s=t_now-run.backstage_since
 		local dist_exit=(exit_goal-pos):Length2D()
+        if run.utility and finale_phase~=3 and route.phase=="approach" and not is_boss_room_now and (not roshan_live or roshan_dist>1000) and ui.fight:Get()
+            and scope.gate_escape(hero,pos,fight.enemies(hero,pos,1050),t_now,exit_goal,hp_frac(hero),t_now<(route.escape_until or 0)) then return true end
 		if not route.farm_done and (route.farm_at or (dist_exit<=700 and roshan_live)) then
 			if open and not is_boss_room_now and not enc_c:find("^bonus_") and not enc_c:find("^sideshow_") and not enc_c:find("^minigame_")
 				and plates.exit_farm(hero,route,roshan,roshan_pos,t_now,fleft) then return true end
@@ -36289,7 +36307,7 @@ local function stage_step(hero)
 		if route.phase=="approach" and not (roshan_live and roshan_dist<900) then
 			local bend=NAV.exit_bend(route,pos,exit_goal,t_now)
 			if bend then
-				route.progress=t_now
+				if not run.utility then route.progress=t_now end
 				run.walk_direct,run.walk_detour,run.exit_push,run.walk_osc=nil,nil,nil,nil
 				set_task("backstage")
 				shared.goal={x=bend.x,y=bend.y,until_t=t_now+0.6}
@@ -36568,6 +36586,18 @@ local function stage_step(hero)
 				run.exit_commit_until = nil
 			end
 			local flood = flood_raw or (run.exit_commit_until ~= nil)
+            if run.utility then
+                local advance=plates.round_update(t_fl,eff_d,left,travel,in_danger)
+                if eff_d<2100 and left>2 and #units>=3 and scope.gate_escape(hero,pos,units,t_fl,hold,hp_now,false) then return true end
+                if advance and free_wave then
+                    local aim=waypoint(pos,hold) or hold
+                    shared.goal={x=aim.x,y=aim.y,until_t=t_fl+0.6}
+                    if cw>0 and combat_step(hero,units,aim,1.8,hold,hold,false,nil,aim) then return true end
+                    set_task("to_exit")
+                    walk_to(hold,false)
+                    return true
+                end
+            end
 			if run._is_sb and ui.fight:Get() and eff_d>600 and not carrying_crystal(hero)
 				and ((not free_wave and (flood or left<=travel+buf+4)) or (in_danger and (hp_now<0.38 or overwhelmed)))
 				and (cw>=3 or (cw>0 and hp_now<0.48))
@@ -37315,6 +37345,73 @@ end
 -- Dead with a life left, the mode lets us pick where to come back (dark_carnival_respawn).
 -- Always prefers teleporting close to the stage EXIT (open door, exit hold, direction hint, or the
 -- forward-most living ally), stepping back progressively if the server rejects a spot near a closed gate.
+-- Prefer a reachable, open landing over a short distance to the arch.
+function plates.safe_landing(hero,center,rings,goal,units)
+    local bins={}
+    for _,radius in ipairs(rings) do
+        for i=1,(radius==0 and 1 or 12) do
+            local x,y=center.x+radius*RING.cos[i],center.y+radius*RING.sin[i]
+            local p=Vector(x,y,center.z)
+            if GridNav.IsTraversable(p) and not shared.blocked_at(x,y) and not plates.tree_blocked_pt(x,y,55) then
+                local hazard=shared.danger_at and shared.danger_at(x,y) or 0
+                local score=(p-goal):Length2D()/210+math.max(0,hazard)*80
+                local crowded=hazard>=0.5
+                for _,u in ipairs(units) do
+                    local dx,dy=u.x-x,u.y-y
+                    local vx,vy=u.vx or 0,u.vy or 0
+                    local dt=math.min(1.35,math.max(0,-(dx*vx+dy*vy)/(1+vx*vx+vy*vy)))
+                    local d=math.sqrt((dx+vx*dt)^2+(dy+vy*dt)^2)
+                    local reach=math.min(780,math.max(410,(u.reach or u.melee_range or 160)+225))
+                    if d<reach then crowded=true end
+                    if d<reach+480 then score=score+(reach+480-d)/55+math.max(0,reach-d)*0.12 end
+                end
+                if crowded then score=score+1500 end
+                if not bins[i] or score<bins[i].score then
+                    score=score+closed_cost(x,y,center.z)*4
+                    if not bins[i] or score<bins[i].score then bins[i]={p=p,score=score} end
+                end
+            end
+        end
+    end
+    local best,cost
+    for attempt=1,5 do
+        local k,v
+        for i,b in pairs(bins) do if not v or b.score<v.score then k,v=i,b end end
+        if not v or (cost and v.score>=cost) then break end
+        bins[k]=nil
+        local p,c=v.p,v.score
+        local gaps=0
+        for j=1,12,2 do
+            local q=Vector(p.x+RING.cos[j]*315,p.y+RING.sin[j]*315,p.z)
+            if plates.grid_ok(q.x,q.y,q.z) and plates.clear_line_wide(p,q,24) then gaps=gaps+1 end
+        end
+        if gaps<3 then c=c+200 end
+        if (p-goal):Length2D()>140 then
+            local path=GridNav.BuildPath(p,goal,false)
+            if not path or #path==0 or (path[#path]-goal):Length2D()>320 then c=c+600
+            else
+                local at,len=p,0
+                for _,q in ipairs(path) do
+                    local d=(q-at):Length2D()
+                    if len<950 and d>1 then
+                        local dx,dy=q.x-at.x,q.y-at.y
+                        for _,u in ipairs(units) do
+                            local x,y=u.x+(u.vx or 0)*0.9-at.x,u.y+(u.vy or 0)*0.9-at.y
+                            local f=math.max(0,math.min(1,(950-len)/d,(x*dx+y*dy)/(d*d)))
+                            if (x-dx*f)^2+(y-dy*f)^2<280^2 then c=c+12 end
+                        end
+                    end
+                    at,len=q,len+d
+                end
+                c=c+math.max(0,len-(p-goal):Length2D())/110
+            end
+        end
+        if not cost or c<cost then best,cost=p,c end
+    end
+    return best,cost
+end
+
+
 local REVIVE_RINGS = {0, 260, 560, 950, 1450, 2100, 2900, 3600}
 local function revive_goal(hero)
 	if run.arrow then return run.arrow, true end
@@ -37331,8 +37428,9 @@ local function revive_goal(hero)
 end
 
 ---@param rings number[]
-local function revive_spot(hero, center, rings, goal, goal_w, units)
-	units = units or fight.enemies(hero, center, 4500)
+local function revive_spot(hero, center, rings, goal, goal_w, units, arena)
+	units = units or fight.enemies(hero, center, 5000)
+    if goal and not arena then return plates.safe_landing(hero,center,rings,goal,units) end
 	local best, best_c
 	local z = center.z or Entity.GetAbsOrigin(hero).z
 	for _, r in ipairs(rings) do
@@ -37377,7 +37475,7 @@ local function pick_revive(hero)
 	if ext.revive_pending(t,fell) then return end
 	local goal, gate_open = revive_goal(hero)
 	-- Boss stages: the fight happens at the ARENA CENTER — revive roughly in the middle.
-	-- Survive waves (even with wave minibosses like gaoler/giga_clown/primal_beast) & open gates ALWAYS revive at the EXIT!
+	-- Survive waves (even with wave minibosses like gaoler/giga_clown/primal_beast) & open gates use the exit as a route target.
 	local is_survive_wave = wants("Survive") and not wants("DefeatBoss")
 	local boss_mode = (not gate_open) and (not is_survive_wave)
 		and (wants("DefeatBoss") or run.had_boss_obj or (spot.boss ~= nil and spot.is_stage_boss(spot.boss)))
@@ -37406,7 +37504,7 @@ local function pick_revive(hero)
 		if s == 1 and goal then
 			if boss_mid then
 				-- Boss stage Tier 1: revive roughly in the center of the arena
-				local b, bc = revive_spot(hero, goal, {0, 220, 440, 680, 950}, goal, 85)
+				local b, bc = revive_spot(hero, goal, {0, 220, 440, 680, 950}, goal, 85,nil,true)
 				return b, bc, "arena"
 			end
 			-- Wave / open gate Tier 1: right in front of the exit gate (slightly inset toward hero if gate is still closed)
@@ -37415,8 +37513,8 @@ local function pick_revive(hero)
 				local d = (fell - goal):Length2D()
 				anchor = Vector(goal.x + (fell.x - goal.x) / d * 240, goal.y + (fell.y - goal.y) / d * 240, goal.z)
 			end
-			local rings = gate_open and {0, 140, 280, 460, 680, 950} or {160, 340, 560, 820, 1150}
-			local b, bc = revive_spot(hero, anchor, rings, goal, gate_open and 65 or 95)
+			local rings = {220,480,780,1120,1530,1980,2450}
+			local b, bc = revive_spot(hero, anchor, rings, goal)
 			return b, bc, "exit"
 		elseif s == 2 and goal and (goal - fell):Length2D() > 900 then
 			-- Tier 2: inset 1100u ahead of the exit toward us (safe if exit arch itself is restricted)
@@ -40678,8 +40776,14 @@ do
     local nav=use("assets.dc_nav")
     local key=nav.grid_key
     local offsets={1,-1,4096,-4096}
+    local function in_room(m,k)
+        local r=m.template
+        if not r then return true end
+        local x,y=k//4096-1024-r.left,k%4096-1024-r.bottom
+        return x>=0 and y>=0 and x<r.w and y<r.h
+    end
     local function seed(m,k)
-        if m.tiles[k]~=nil or m.count>=65536 then return end
+        if m.tiles[k]~=nil or m.count>=65536 or not in_room(m,k) then return end
         m.count=m.count+1
         m.tiles[k]=0
         m.tail=m.tail+1
@@ -40717,17 +40821,19 @@ do
         end
         return a
     end
-    local function candidate(a,id)
+    local function candidate(a,id,selected)
         assert(id:match("^[a-z0-9_]+$"))
         local start,n=a.index:match('"'..id..'":%[(%d+),(%d+)%]')
-        local s=read_atlas(#a.index+1+tonumber(start),tonumber(n))
+        local prefix=not selected and a.index:match('"'..id..'":(%d+)')
+        local s=read_atlas(#a.index+1+tonumber(start),tonumber(prefix or n))
+        if prefix then s=s..',"enemies":"","crates":"","mask":""}' end
         -- Runtime records have a fixed layout. Validate their alphabet and
         -- lengths without parsing the full grid with the general JSON decoder.
         local rid,name,w,h,x,y,trees,enemies,crates,mask=s:match(
-            '^{"id":"([a-z0-9_]+)","name":"([a-z0-9_/]+)","w":(%d+),"h":(%d+),"x":(%-?%d+),"y":(%-?%d+),"trees":"([0-9,;%-]*)","enemies":"([0-9,;%-]*)","crates":"([0-9,;%-]*)","mask":"([01]+)"}$')
+            '^{"id":"([a-z0-9_]+)","name":"([a-z0-9_/]+)","w":(%d+),"h":(%d+),"x":(%-?%d+),"y":(%-?%d+),"trees":"([0-9,;%-]*)","enemies":"([0-9,;%-]*)","crates":"([0-9,;%-]*)","mask":"([01]*)"}$')
         local rec={id=rid,name=name,w=tonumber(w),h=tonumber(h),x=tonumber(x),y=tonumber(y),
             trees=trees,enemies=enemies,crates=crates,mask=mask}
-        assert(rid==id and rec.w*rec.h==#mask and rec.w>0 and rec.h>0
+        assert(rid==id and (prefix and #mask==0 or rec.w*rec.h==#mask) and rec.w>0 and rec.h>0
             and rec.x%64==0 and rec.y%64==0)
         rec.xy=locations(rec.trees)
         rec.spawns,rec.boxes=locations(rec.enemies),locations(rec.crates)
@@ -40827,7 +40933,10 @@ do
             return
         end
         if a.top and a.top.score-a.next_score>=0.15 then
-            local r=a.top
+            local r=candidate(a,a.top.id,true)
+            assert(r.trees==a.top.trees)
+            r.ox,r.oy,r.matches,r.score=a.top.ox,a.top.oy,a.top.matches,a.top.score
+            m.tiles,m.count,m.queue,m.head,m.tail={},0,{},1,0
             r.left,r.bottom=(r.ox+r.x)//64,(r.oy+r.y)//64
             m.template=r
             if ui.atlas_status then ui.atlas_status(r) end
@@ -40837,6 +40946,7 @@ do
             a.step,a.top,a.next_score=0,nil,nil
         else a.stop=true end
         a.list,a.seen=nil,nil
+        if a.stop then a.index,a.ids,a.top=nil,nil,nil end
     end
     function scope.atlas_tick(m,pos,t)
         if m.atlas and m.atlas.stop and m.atlas.room==run.encounter then return end
@@ -40876,7 +40986,7 @@ do
             local b=key(floor((x+ax*184)/64),floor((y+ay*184)/64))
             if not occupied(m,a,t) and not occupied(m,b,t) then exits=exits+1 end
         end
-        if m.template and exits>0 then
+        if exits>0 then
             local far=0
             for i=-1,1 do
                 local ax,ay=ux-uy*i*0.56,uy+ux*i*0.56
@@ -40891,8 +41001,8 @@ do
     function scope.scan_escape(pos,t)
         if not run.utility or not GridNav or not GridNav.IsTraversable then return end
         local m=run.escape_map
-        if not m or t<m.t or (m.count>=65536 and m.room~=run.encounter) then
-            m={tiles={},count=0,queue={},head=1,tail=0,cost={},t=t,step=0}
+        if not m or t<m.t or m.room~=run.encounter or m.stage~=run.stage_start_at then
+            m={stage=run.stage_start_at,tiles={},count=0,queue={},head=1,tail=0,cost={},t=t,step=0}
             run.escape_map=m
         end
         local cell=key(floor(pos.x/64),floor(pos.y/64))
@@ -40909,7 +41019,7 @@ do
             local d=m.step<12 and 256 or m.step<24 and 384 or 128
             m.step=(m.step+1)%36
             local k=key(floor((pos.x+RING.cos[i]*d)/64),floor((pos.y+RING.sin[i]*d)/64))
-            if m.tiles[k]~=nil or m.count<65536 then
+            if m.tiles[k]~=nil or (m.count<65536 and in_room(m,k)) then
                 if m.tiles[k]==nil then m.count=m.count+1 end
                 sample(m,k,pos.z)
             end
@@ -42008,6 +42118,56 @@ function scope.guard_eggs(units,pos,hp)
 	end
 	return out
 end
+
+function scope.gate_escape(hero,pos,units,t,goal,hp,stalled)
+    if not run.utility or run.minigame or run.in_airlock or fight.brawl or spot.active
+        or shared.dc_spotlight_active or shared.dc_dodger_pending or t<(shared.dodge_until or 0)
+        or NPC.IsStunned(hero) or NPC.HasState(hero,Enum.ModifierState.MODIFIER_STATE_ROOTED)
+        or fight.busy(hero) then return false end
+    local pack,front=0,0
+    local gx,gy=goal.x-pos.x,goal.y-pos.y
+    local len=math.max(1,math.sqrt(gx*gx+gy*gy))
+    for _,u in ipairs(units) do
+        if not u.decoy and u.visible~=false then
+            local x,y=u.x-pos.x,u.y-pos.y
+            local dx,dy=x+(u.vx or 0)*0.72,y+(u.vy or 0)*0.72
+            if math.min(x*x+y*y,dx*dx+dy*dy)<590^2 then
+                pack=pack+1
+                if dx*gx+dy*gy>0 and math.abs(dx*gy-dy*gx)<len*195 then front=front+1 end
+            end
+        end
+    end
+    if pack<3 and not stalled then return false end
+    scope.scan_escape(pos,t)
+    local near,press,blocked,walls=pressure_ring(pos,units)
+    local i=math.floor(math.atan(gy,gx)*6/math.pi+0.5)%12+1
+    local cost=run.utility.map_cost
+    if not stalled and front<2 and walls<3 and press<2 and (not cost or cost[i]<2.5) then return false end
+    -- Limit voluntary flanks so an open gate cannot trigger endless circling.
+    local flank=run.gate_flank
+    if not flank or flank.stage~=run.stage_start_at or flank.room~=run.encounter or t<flank.t or t-flank.t>1.45 then
+        flank={stage=run.stage_start_at,room=run.encounter,t=t}
+        run.gate_flank=flank
+    elseif not stalled and t-flank.t>0.72 and press<2 then return false end
+    scope.escape_progress(hero,pos,t,false)
+    if cost and run.escape_map.pack_t~=run.escape_map.t then
+        run.escape_map.pack_t=run.escape_map.t
+        for j=1,12 do
+            local x,y=pos.x+RING.cos[j]*450,pos.y+RING.sin[j]*450
+            local n=0
+            for _,u in ipairs(units) do
+                if (x-u.x-(u.vx or 0)*0.8)^2+(y-u.y-(u.vy or 0)*0.8)^2<310^2 then
+                    n=n+1
+                    if n>=3 then break end
+                end
+            end
+            cost[j]=math.min(14,cost[j]+n*1.25)
+        end
+    end
+    shared.goal={x=goal.x,y=goal.y,until_t=t+0.6}
+    return scope.breakout_step(hero,pos,near,t,goal,nil,blocked)
+end
+
 
 function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, door_left, retreat_hint)
 	local t = now()
@@ -46128,6 +46288,7 @@ local function pause_crystal(t,why)
 end
 
 local function optional_safe(hero)
+    if plates.round_priority() then return false end
 	local hp = hp_frac(hero)
 	local pos = Entity.GetAbsOrigin(hero)
 	-- Already carrying a crystal: prioritize delivering it to the VIP even late in the round
@@ -46451,6 +46612,7 @@ function spot.guard_perimeter(hero, center, inner_r, outer_r, detail_tag)
 end
 
 local function optional_step(hero)
+    if plates.round_priority() then return false end
 	local pos = Entity.GetAbsOrigin(hero)
 	local inv_state = Enum.ModifierState and Enum.ModifierState.MODIFIER_STATE_INVULNERABLE or 8
 	-- Rescue: break the cage (skip invulnerable/completed cages; navigate via objective_walk & clear blockers when far!)
@@ -48660,7 +48822,10 @@ function plates.exit_plan(hero,goal,t)
 		r.progress,r.best=t,score
 		run.path,run.nav_stick,run.walk_detour,run.walk_direct,run.last_move=nil,nil,nil,nil,nil
 		run.walk_osc,run.exit_push=nil,nil
-		if phase=="approach" then run.exit_push_ban=t+1.0 end
+		if phase=="approach" then
+            run.exit_push_ban=t+1.0
+            if run.utility then r.bend,r.retry_bend,r.escape_until=nil,t+0.85,t+0.48 end
+        end
 	end
 	if phase~=r.phase then
 		r.nudge=nil
