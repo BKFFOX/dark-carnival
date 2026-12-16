@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.63"
+local DC_VERSION = "3.8.65"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -5064,6 +5064,96 @@ end
 
 -- Scan all active flying & spawning Wheel of Wonder saws once per solve.
 -- Among equally safe wheel routes, avoid ending up in melee range of several adds.
+-- Shared melee forecast. Never use spell radius as ordinary attack range.
+function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state)
+    local min,max,sqrt=math.min,math.max,math.sqrt
+    local lag=max(0.10,min(0.24,auto_latency()+0.075))
+    local threats=state.threats
+    local n,urgent=0,false
+    if not state.sweep or t>=state.sweep then
+        for npc,v in pairs(state.track) do
+            if t-v.last>1 then state.track[npc]=nil end
+        end
+        state.sweep=t+1
+    end
+    for _,u in ipairs(units) do
+        if u.npc and u.melee_range and u.visible~=false and not (u.ranged or u.decoy or u.prio_destroy or u.attack_only
+            or u.caster_boss or (u.ally_engaged and not u.on_me)) then
+            local x,y=u.x-pos.x,u.y-pos.y
+            local reach=u.melee_range+hull+(u.hull or 24)
+            local dist=sqrt(x*x+y*y)
+            if dist<reach+380 and not NPC.IsStunned(u.npc) then
+                local npc=u.npc
+                local v=state.track[npc]
+                if not v or t-v.last>0.45 then v={}; state.track[npc]=v end
+                local swing=NPC.IsAttacking(npc)
+                local ap=NPC.GetAttackAnimPoint(npc) or 0
+                if ap<=0 or ap>1.5 then ap=0.32 end
+                if swing and not v.swing then
+                    v.start=t
+                    v.period=max(ap+0.03,NPC.GetSecondsPerAttack(npc,false) or 1)
+                elseif not swing and v.swing and t<v.start+ap then
+                    v.start=nil -- cancelled
+                end
+                v.last,v.swing=t,swing
+                if v.start and t>=v.start+v.period then
+                    v.start=swing and t or nil
+                end
+                local vx,vy=u.vx or 0,u.vy or 0
+                local closing=min(600,max(0,-(vx*x+vy*y)/max(dist,1)))
+                if not swing and u.closing and closing<60 then closing=math.min(550,NPC.GetMoveSpeed(npc) or 300) end
+                local gap=max(0,dist-reach)
+                local own=0
+                if state.walk then
+                    local dx,dy=state.walk.x-pos.x,state.walk.y-pos.y
+                    local len=sqrt(dx*dx+dy*dy)
+                    if len>1 then own=max(0,(dx*x+dy*y)/max(1,dist)/len)*min(ms,len/0.30) end
+                end
+                local eta=gap==0 and 0 or gap/max(1,closing)
+                local impact=eta+ap
+                if v.start then
+                    local left=v.start+ap-t
+                    if swing and left>0 then impact=left
+                    else impact=max(eta,v.start+v.period-t)+ap end
+                end
+                local advance=min(gap,closing*min(eta,0.65))
+                local scale=1-advance/max(1,dist)
+                local clearance=reach+28+own*lag
+                local spare=impact-lag-max(0,clearance-dist+advance)/ms
+                if ranged and own>0 and gap<(own+closing)*(lag+0.20)
+                    and not v.start then urgent=true end
+                if spare<=0.13 or ((ranged or swing) and spare<=point+0.21 and (closing>0 or swing or gap==0)) then urgent=true end
+                n=n+1
+                local row=threats[n] or {}
+                threats[n]=row
+                row.x,row.y,row.r,row.d=x*scale,y*scale,clearance,max(0,dist-advance)
+                row.impact=impact
+                row.step=min(240,ms*max(0,impact-lag))
+            end
+        end
+    end
+    state.n,state.ms=n,ms
+    if not urgent then return end
+    local best=-math.huge
+    for i=1,12 do
+        if not allowed or allowed[i] then
+            local ux,uy=ring.cos[i],ring.sin[i]
+            local score=0
+            for j=1,n do
+                local r=threats[j]
+                local d=sqrt((r.x-ux*r.step)^2+(r.y-uy*r.step)^2)
+                local finish=sqrt((r.x-ux*240)^2+(r.y-uy*240)^2)
+                score=score+0.09*(finish-r.d)+min(80,d-r.r)-min(80,r.d-r.r)+0.4*min(100,finish-r.r)
+                if d<r.r-28 then score=score-600 end
+                if finish<r.r then score=score-150 end
+            end
+            state.ranks[i]=score
+            best=max(best,score)
+        else state.ranks[i]=-math.huge end
+    end
+    return best>-math.huge
+end
+
 function D.melee_pressure(x,y,enemies,hp)
 	local cost=0
 	for _,e in ipairs(enemies or {}) do
@@ -5429,6 +5519,126 @@ function D.blast_clearance(strikes,hx,hy,cx,cy,ms,t,turn,lag,hull,heading)
 		end
 	end
 	return first,second
+end
+-- Moving projectile pairs. Test the old order during input delay, then
+-- continuous relative motion on the new leg and after reaching its end.
+do
+    local lanes={}
+    for i=1,6 do lanes[i]={} end
+    local function squared(x,y,vx,vy,dt)
+        local d=vx*vx+vy*vy
+        local u=d>0.001 and math.min(dt,math.max(0,-(x*vx+y*vy)/d)) or 0
+        local a,b=x+u*vx,y+u*vy
+        return a*a+b*b
+    end
+    local function clearance(n,ox,oy,dx,dy,ms,delay)
+        local sx,sy=ox*delay,oy*delay
+        local ax,ay=dx-sx,dy-sy
+        local walk=math.sqrt(ax*ax+ay*ay)/ms
+        local ux,uy=ax/math.max(0.001,walk),ay/math.max(0.001,walk)
+        local margin=150
+        for i=1,n do
+            local l=lanes[i]
+            local vx,vy=l.vx,l.vy
+            local d=squared(l.x,l.y,vx-ox,vy-oy,math.min(delay,l.life))
+            if l.life>delay then
+                local x,y=l.x+vx*delay-sx,l.y+vy*delay-sy
+                d=math.min(d,squared(x,y,vx-ux,vy-uy,math.min(walk,l.life-delay)))
+                if l.life>delay+walk then
+                    d=math.min(d,squared(x+vx*walk-ax,y+vy*walk-ay,vx,vy,l.life-delay-walk))
+                end
+            end
+            if d<l.r*l.r then return -1 end
+            margin=math.min(margin,math.sqrt(d)-l.r)
+        end
+        return margin
+    end
+    function D.crossfire(hero,p,def,filter,best)
+        local list=HAZ.active_list()
+        if #list>6 or #list<2 or def.ms<80 or #HAZ.safe_zones()>0 then return end
+        local n,t,ms=0,def.gt,def.ms
+        for i=1,#list do
+            local h=list[i]
+            if h.sh~="capsule" or h.layer~="lin" or h.wheel or h.radial_ray or h.hook or h.depth or h.ew
+                or h.precaution or h.static_beam or not(h.x and h.y and h.t0 and h.ux and h.uy and h.spd and h.dist) or h.spd<1 then return end
+            local age=math.max(0,t-h.t0)
+            local life=h.dist/h.spd-age
+            local vx,vy=h.ux*h.spd,h.uy*h.spd
+            local x,y=h.x+vx*age-p.x,h.y+vy*age-p.y
+            local r=(h.w or 120)+def.hull
+            local eta=math.max(0,-(x*h.ux+y*h.uy+r)/h.spd)
+            if not filter(h,eta) then return end
+            if life>0 and squared(x,y,vx,vy,math.min(life,2.4))<(r+590)^2 then
+                n=n+1
+                local l=lanes[n]
+                l.vx,l.vy,l.x,l.y,l.r,l.life=vx,vy,x,y,r,math.min(life,2.6)
+            end
+        end
+        if n<2 then return end
+        local prev=D.commit
+        local old=prev and prev.sent and prev.finish_by>t and not last_hold
+        local dx,dy=old and prev.x-p.x or 0,old and prev.y-p.y or 0
+        local left=math.sqrt(dx*dx+dy*dy)
+        local lag=math.min(0.20,math.max(0.10,WHEEL_ORDER.lag+0.04))
+        local k=math.min(1/lag,ms/math.max(1,left))
+        local vx,vy=dx*k,dy*k
+        local z=p.z or 0
+        if best and best.safe then
+            local x,y=best.x-p.x,best.y-p.y
+            local continuing=old and (x-dx)^2+(y-dy)^2<16^2
+            if continuing or (clearance(n,vx,vy,x,y,ms,lag)>=12 and clearance(n,0,0,x,y,ms,0.06)>=12) then return end
+        end
+        local _,blocks=collect_enemies(hero,p,false,t,true)
+        local function open(x,y)
+            local ok,line=check_walkable(p.x,p.y,x,y,z)
+            return ok and line and not segment_bodyblocked(p.x,p.y,x,y,def.hull,blocks)
+        end
+        if old and left>20 and clearance(n,0,0,dx,dy,ms,0)>=6 and open(prev.x,prev.y) then
+            return {x=prev.x,y=prev.y,z=z,safe=true,t_reach=left/ms}
+        end
+        local top,x,y,duration=-math.huge
+        if n==2 then
+            local a,b=lanes[1],lanes[2]
+            local speed=math.sqrt(a.vx*a.vx+a.vy*a.vy)
+            local ux,uy=a.vx/speed,a.vy/speed
+            local across=ux*b.vy-uy*b.vx
+            local pa,pb=a.y*ux-a.x*uy,b.y*ux-b.x*uy
+            local free=math.abs(pa-pb)-a.r-b.r
+            if math.abs(across)<1 and free>=12 and free<125 then
+                local mid=(pa+pb+(pa<pb and 1 or -1)*(a.r-b.r))*0.5
+                for sign=-1,1,2 do
+                    local ax,ay=ux*sign*115-uy*mid,uy*sign*115+ux*mid
+                    local gap=math.min(clearance(n,vx,vy,ax,ay,ms,lag),clearance(n,vx,vy,ax,ay,ms,0.065))
+                    local ft=face_time(hero,p.x+ax,p.y+ay,z)
+                    if ft>lag then gap=math.min(gap,clearance(n,0,0,ax,ay,ms,ft)) end
+                    if gap>=6 and open(p.x+ax,p.y+ay) then
+                        top,x,y,duration=gap-4,p.x+ax,p.y+ay,math.sqrt(ax*ax+ay*ay)/ms+ft
+                        break
+                    end
+                end
+            end
+        end
+        for i=1,RAY_N do
+            local ux,uy=RAY_COS[i],RAY_SIN[i]
+            for j=1,3 do
+                local len=math.min(565,ms*0.49*j)
+                local ax,ay=ux*len,uy*len
+                local gap=clearance(n,vx,vy,ax,ay,ms,lag)
+                if gap>=4 then
+                    gap=math.min(gap,clearance(n,vx,vy,ax,ay,ms,0.065))
+                    if gap>=4 then
+                        local ft=face_time(hero,p.x+ax,p.y+ay,z)
+                        if ft>lag then gap=math.min(gap,clearance(n,0,0,ax,ay,ms,ft)) end
+                        local score=gap>=4 and math.min(56,gap)-len*0.04-ft*80 or -math.huge
+                        if score>top and open(p.x+ax,p.y+ay) then
+                            top,x,y,duration=score,p.x+ax,p.y+ay,len/ms+ft
+                        end
+                    end
+                end
+            end
+        end
+        if x then return {x=x,y=y,z=z,t_reach=duration,safe=true} end
+    end
 end
 local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	local hx, hy, hz_z = hpos.x, hpos.y, hpos.z or 0
@@ -6747,14 +6957,14 @@ function D.tick(hero, ctx)
 	if D.commit and q.danger <= 0 and not q.outside_safe then
 		local cdx, cdy = D.commit.x - hx, D.commit.y - hy
 		local cd = math.sqrt(cdx * cdx + cdy * cdy)
-		if D.commit.escape and cd>16 and def.gt<D.commit.finish_by then
+		if D.commit.escape and cd>22 and def.gt<D.commit.finish_by then
 			-- Do not hand movement back to the attack order on the very edge.
 			-- Re-query live hazards in case the marker expired or the boss turned.
 			local padded=HAZ.query(hx,hy,def.gt,filter_fn,48)
 			if padded.escape or (padded.primary and (padded.primary.charge or padded.primary.ranged_shot or padded.primary.flame)) then
 				q,finishing_commit=padded,true
 			end
-		elseif D.commit.radial and D.commit.radial.t_exp and cd>16 and cd<350 and D.commit.radial.t_exp>def.gt
+		elseif D.commit.radial and D.commit.radial.t_exp and cd>22 and cd<350 and D.commit.radial.t_exp>def.gt
 			and def.gt<D.commit.finish_by and filter_fn(D.commit.radial,0) then
 			local endseg=HAZ.eval_segment(hx,hy,D.commit.x,D.commit.y,def.gt,def.ms,filter_fn,
 				face_time(hero,D.commit.x,D.commit.y,hz_z),WHEEL_ORDER)
@@ -6816,9 +7026,9 @@ function D.tick(hero, ctx)
 			end
 		end
 	end
-	if q.danger <= 0 and not q.outside_safe and can_walk and #HAZ.active_list()>0 and NPC.IsRunning(hero) then
+	if q.danger <= 0 and not q.outside_safe and can_walk and #HAZ.active_list()>0 and (NPC.IsRunning(hero) or (D.commit and D.commit.sent and def.gt<=D.commit.finish_by)) then
 		local fx, fy = hero_forward(hero)
-        local motion_goal = ctx and ctx.move_goal
+        local motion_goal = D.commit and D.commit.sent and D.commit or ctx and ctx.move_goal
         if motion_goal then
             local dx, dy = motion_goal.x - hx, motion_goal.y - hy
             local length = math.sqrt(dx*dx+dy*dy)
@@ -7222,6 +7432,11 @@ function D.tick(hero, ctx)
 	elseif can_walk then
 		best_pt, t_reach = find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	end
+    if can_walk and not (spot_sz or rush_door or q.spread or def.tethered or resume or def.other_ms)
+        and q.primary and q.primary.layer=="lin" and #HAZ.active_list()>1 then
+        local route=D.crossfire(hero,hpos,def,filter_fn,best_pt)
+        if route then best_pt,t_reach=route,route.t_reach end
+    end
 	if can_walk and (not best_pt or not best_pt.safe) and ctx and ctx.under_pressure and items_allowed
 	    and not (spot_sz or rush_door or def.tethered or q.spread or q.precaution_only or predictive_intercept)
 	    and q.danger>0 and ctx_reason=="ok" and NPC.GetItem and not NPC.IsChannellingAbility(hero)
@@ -34225,7 +34440,7 @@ local function find(id)
 	hud._find_next[id] = tc + 1.2
 	local root = find_hud()
 	local f = root and root:FindChildTraverse(id)
-	found[id] = f or panel
+	found[id] = f or (panel and panel:IsValid() and panel or nil)
 	return found[id]
 end
 
@@ -34356,30 +34571,44 @@ local function text_size_10(text)
 end
 
 -- one line of a hero card: a coloured letter and a number, the width of the card
+-- Panorama geometry changes only on read_hud(). Keep rendering every frame,
+-- but build the labels, colours and vertices once per layout/data change.
+local layout
+local function remember(fn,...)
+    layout[#layout+1]={fn,...}
+end
+local function paint(items)
+    for i=1,#items do
+        local c=items[i]
+        if #c==6 then c[1](c[2],c[3],c[4],c[5],c[6])
+        elseif #c==3 then c[1](c[2],c[3])
+        else c[1](c[2],c[3],c[4],c[5],c[6],c[7]) end
+    end
+end
 local function card_row(x, y, w, letter, text, color)
 	local h = 13
-	Render.FilledRect(Vec2(x, y), Vec2(x + w, y + h), Color(10, 10, 14, 215), 3, Enum.DrawFlags.RoundCornersAll)
-	Render.FilledRect(Vec2(x, y), Vec2(x + 12, y + h), Color(color.r, color.g, color.b, 90), 3, Enum.DrawFlags.RoundCornersLeft)
+	remember(Render.FilledRect,Vec2(x, y), Vec2(x + w, y + h), Color(10, 10, 14, 215), 3, Enum.DrawFlags.RoundCornersAll)
+	remember(Render.FilledRect,Vec2(x, y), Vec2(x + 12, y + h), Color(color.r, color.g, color.b, 90), 3, Enum.DrawFlags.RoundCornersLeft)
 	local ls = text_size_10(letter)
-	Render.Text(DATA.font, 10, letter, Vec2(x + 6 - ls.x / 2, y + h / 2 - ls.y / 2), color)
+	remember(Render.Text,DATA.font, 10, letter, Vec2(x + 6 - ls.x / 2, y + h / 2 - ls.y / 2), color)
 	local vs = text_size_10(text)
-	Render.Text(DATA.font, 10, text, Vec2(x + 15, y + h / 2 - vs.y / 2), Color(235, 235, 240, 255))
+	remember(Render.Text,DATA.font, 10, text, Vec2(x + 15, y + h / 2 - vs.y / 2), Color(235, 235, 240, 255))
 end
 
 -- the score line on top: a triangle up or down and how far from an average pick
 local function score_row(x, y, w, score)
 	local h = 13
 	local color = score >= 0.5 and DATA.GOOD or score <= -0.5 and DATA.BAD or DATA.GOLD
-	Render.FilledRect(Vec2(x, y), Vec2(x + w, y + h), Color(10, 10, 14, 215), 3, Enum.DrawFlags.RoundCornersAll)
+	remember(Render.FilledRect,Vec2(x, y), Vec2(x + w, y + h), Color(10, 10, 14, 215), 3, Enum.DrawFlags.RoundCornersAll)
 	local cx, cy = x + 7, y + h / 2
 	if score >= 0 then
-		Render.FilledTriangle({Vec2(cx - 4, cy + 3), Vec2(cx + 4, cy + 3), Vec2(cx, cy - 3)}, color)
+		remember(Render.FilledTriangle,{Vec2(cx - 4, cy + 3), Vec2(cx + 4, cy + 3), Vec2(cx, cy - 3)}, color)
 	else
-		Render.FilledTriangle({Vec2(cx - 4, cy - 3), Vec2(cx + 4, cy - 3), Vec2(cx, cy + 3)}, color)
+		remember(Render.FilledTriangle,{Vec2(cx - 4, cy - 3), Vec2(cx + 4, cy - 3), Vec2(cx, cy + 3)}, color)
 	end
 	local text = string.format("%.2f", math.abs(score))
 	local vs = text_size_10(text)
-	Render.Text(DATA.font, 10, text, Vec2(x + w - 3 - vs.x, y + h / 2 - vs.y / 2), color)
+	remember(Render.Text,DATA.font, 10, text, Vec2(x + w - 3 - vs.x, y + h / 2 - vs.y / 2), color)
 end
 
 -- win-rate points over an average pick, nudged by how it did next to the allies already picked;
@@ -34420,7 +34649,7 @@ local function draw_cards()
 			card_row(r.x + 2, r.y + r.h - 30, w, "W", string.format("%.1f%%", row.wr * 100), DATA.tone(row.wr, base))
 			card_row(r.x + 2, r.y + r.h - 15, w, "P", string.format("%.1f%%", row.pick * 100), DATA.GOLD)
 			if card == best then
-				Render.Rect(Vec2(r.x - 2, r.y - 2), Vec2(r.x + r.w + 2, r.y + r.h + 2), DATA.GOLD, 4, Enum.DrawFlags.RoundCornersAll, 2)
+				remember(Render.Rect,Vec2(r.x - 2, r.y - 2), Vec2(r.x + r.w + 2, r.y + r.h + 2), DATA.GOLD, 4, Enum.DrawFlags.RoundCornersAll, 2)
 			end
 		end
 	end
@@ -34448,11 +34677,11 @@ local function tree_pill(cx, y, pick, won, color)
 	local w = 6
 	for i, part in ipairs(parts) do part[3] = text_size_10(part[1]).x + (i == 2 and 5 or 1); w = w + part[3] end
 	local x = cx - w / 2
-	Render.FilledRect(Vec2(x, y), Vec2(x + w, y + h), Color(10, 10, 14, 225), 3, Enum.DrawFlags.RoundCornersAll)
+	remember(Render.FilledRect,Vec2(x, y), Vec2(x + w, y + h), Color(10, 10, 14, 225), 3, Enum.DrawFlags.RoundCornersAll)
 	x = x + 3
 	for _, part in ipairs(parts) do
 		local size = text_size_10(part[1])
-		Render.Text(DATA.font, 10, part[1], Vec2(x, y + h / 2 - size.y / 2), part[2])
+		remember(Render.Text,DATA.font, 10, part[1], Vec2(x, y + h / 2 - size.y / 2), part[2])
 		x = x + part[3]
 	end
 end
@@ -34553,6 +34782,7 @@ local function tick()
 		read_hud(nil)
 		return
 	end
+    layout=nil
 	local uname = NPC.GetUnitName(hero)
 	-- Do not decode both cold caches and walk Panorama in the same frame.
 	if hud.loaded_for~=uname then
@@ -34589,12 +34819,19 @@ end
 function stats_mod.OnFrame()
 	if not ui.enable:Get() or not in_camp() or Heroes.GetLocal() then return end
 	tick()
-	local picked, tree = pick_state()
-	if tree then
-		draw_tree()
-	elseif not picked then
-		draw_cards()
-	end
+    local picked,tree=pick_state()
+    if picked and not tree then layout=nil; return end
+    local source=tree and hud.nodes or hud.cards
+    local now=os.clock()
+    if not layout or layout.source~=source or layout.tree~=tree or layout.me~=hud.me
+        or layout.index~=DATA.index or layout.diff~=DATA.difficulty
+        or now>=layout.until_t or now<layout.ts then
+        layout={source=source,tree=tree,me=hud.me,index=DATA.index,diff=DATA.difficulty,
+            ts=now,until_t=now+0.45}
+        if tree then draw_tree() else draw_cards() end
+        if #layout==0 then layout.until_t=now+0.12 end
+    end
+    paint(layout)
 end
 
 function stats_mod.OnDraw()
@@ -34605,6 +34842,7 @@ function stats_mod.OnDraw()
 end
 
 function stats_mod.OnGameEnd()
+    layout=nil
 	DATA.reset()
 	hud.loaded_for,hud._had_pts,hud.next=nil,nil,0
 	hud._by_ref,hud._by_map=nil,nil
@@ -38173,6 +38411,7 @@ function selfplay.OnGameEnd()
 	run.last_exit_goal, run.to_exit_lock, run.opt_open_since, run.boss_killed_at, run.door_side_t = nil, nil, nil, nil, nil
 	ext.freeze_gt, ext.freeze_gt_t, ext.freeze_pos, ext.freeze_pos_t, ext.freeze_banner_t = nil, nil, nil, nil, nil
 	run.exit_push, run.exit_push_ban, run.boss_walk_next, run.combat_since, run.revived, run.roshan_steer = nil, nil, nil, nil, nil, nil
+    run.breakout_stalls=nil
 	run.mv, run.stuck_dirs, run.last_move, run.swing, run.anim, run.spot, run.orbit_dir, run.last_orbit_t, run._team_fctx = nil, nil, nil, nil, nil, nil, nil, nil, nil
 	run.flee_lock, run._boss_aoe, run._boss_st, run.boss_pickup_cd, run.next_dodge_cast = nil, nil, nil, nil, nil
 	shared.dodge_until, shared.kiting_until, shared.goal, shared.ext_armlet_t, shared.ext_toggle_at = 0, 0, nil, nil, nil
@@ -38698,7 +38937,8 @@ local function size_up(units, hero)
 			end
 			if dw ~= 1 then w = w * dw * danger_scale end
 			w = math.min(w, u.big and 10.5 or 9.0)
-			u.reach = atk_rng + (u.hull or 24) + (ranged and 0 or 60)
+			u.melee_range = not ranged and atk_rng>0 and atk_rng or nil
+            u.reach = atk_rng + (u.hull or 24) + (ranged and 0 or 60)
 			local cast = CASTER_REACH[name]
 			if cast then
 				u.reach = math.max(u.reach, cast)
@@ -39770,8 +40010,11 @@ end
 -- Cache only a real attack. After a short allowance for turning and
 -- latency, the animation or the engine must confirm that it started.
 local function start_swing(hero,target,t,point,units,tide_only,basic_only)
-	if fight.largo_active(hero) then return false end
-	if fight.ship_pending(hero,TAG) then return false end
+	local c=run.contact
+    if run.utility and c and c.hero==hero and c.room==run.encounter and t>=c.t and t-c.t<0.15
+        and c.moving and run.last_move and run.last_move.pos==c.dest then return false end
+    if fight.largo_active(hero) then return false end
+    if fight.ship_pending(hero,TAG) then return false end
 	local pending=shared.dc_dodger_pending
 	if pending and pending.free_window and pending.free_window<face_time(hero,target)+point+0.05 then return false end
 	local sent,_,redirected,reason
@@ -40029,7 +40272,17 @@ local function target_in_range(hero, units, hx, hy, range, z)
 					and hp_frac(hero)>=0.55 and not (team_prio and team_prio.prio_destroy) then
 					score=-13+d/2000
 				end
-				if focus_npc == u.npc then score = score - 0.5 end
+				if run.utility and not (u.prio_destroy or u.decoy or snap_lock or want_boss or fight.brawl) then
+                    local closing=-((u.x-hx)*(u.vx or 0)+(u.y-hy)*(u.vy or 0))/math.max(1,d)
+                    if not u.ranged and u.on_me and not u.ally_engaged then
+                        local gap=d-(u.melee_range or 150)-(u.hull or 24)-24
+                        if gap<math.max(0,closing)*0.55+60 then
+                            score=score-(u.hits_to_kill and u.hits_to_kill<=1 and 4 or 1.4)
+                        end
+                    end
+                    if closing<0 and d-closing*0.32>lim then score=score+2.6 end
+                end
+                if focus_npc == u.npc then score = score - 0.5 end
 				if snap_lock and snap_lock == u.npc and not u.decoy then score = score - 1.6 end
 				if not best or score < best_score then
 					local los = (not origin) or d <= 185 or clear_line(origin, Vector(u.x, u.y, u.z or z))
@@ -40444,12 +40697,93 @@ local function breakout_safe(hero,pos,dest,hull,t)
 	return spot.point_hazard(dest.x,dest.y,t)<0.8
 end
 
+-- Remember several real failures at the same place. A single rejected
+-- bearing allowed two adjacent lanes to trade places on every retry.
+function scope.contact_evade(hero,pos,units,near,t,ranged,point)
+    local dd=run._dodger
+    local c=run.contact
+    if not c or hero~=c.hero or c.room~=run.encounter or t<c.t or t-c.t>0.6 then
+        c={hero=hero,room=run.encounter,track={},threats={},ranks={}}
+        run.contact=c
+    end
+    c.t,c.moving=t,false
+    local ms=math.max(100,NPC.GetMoveSpeed(hero) or 320)
+    local hull=NPC.GetHullRadius(hero) or 24
+    local last=run.last_move
+    c.walk=last and last.sent_t and t>=last.sent_t and t-last.sent_t<0.6
+        and (t-last.sent_t<0.15 or NPC.IsRunning(hero)) and last.pos or nil
+    local urgent=dd.contact_plan(hero,pos,units,t,ms,hull,ranged,point,RING,run.utility and run.utility.open,c)
+    local function clear(dest)
+        return breakout_lane(pos,dest,near,hull,false)
+            and breakout_safe(hero,pos,dest,hull,t)
+            and dd.spell_clear(hero,pos,dest.x,dest.y)
+    end
+    if c.dest and t-c.sent<0.17 and run.last_move and run.last_move.pos==c.dest
+        and (c.dest.x-pos.x)^2+(c.dest.y-pos.y)^2>44^2 and clear(c.dest) and not urgent then
+        c.moving=true
+        return true
+    end
+    if not urgent then return false end
+    for attempt=1,12 do
+        local k,score=nil,-math.huge
+        for i=1,12 do
+            if c.ranks[i]>score then k,score=i,c.ranks[i] end
+        end
+        if not k then break end
+        c.ranks[k]=-math.huge
+        for len=240,120,-120 do
+            local dest=Vector(pos.x+RING.cos[k]*len,pos.y+RING.sin[k]*len,pos.z)
+            if clear(dest) then
+                if c.dest and t-c.sent<0.19 and run.last_move and run.last_move.pos==c.dest
+                    and (dest.x-c.dest.x)^2+(dest.y-c.dest.y)^2<84^2 and clear(c.dest) then
+                    c.moving=true
+                    return true
+                end
+                local sent,actual=order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dest)
+                if not sent then return false end
+                c.dest,c.sent,c.moving=actual or dest,t,true
+                run.last_move={pos=c.dest,attack=false,sent_t=t,until_t=t+0.32}
+                run.swing,run.flee_lock,run.mv,run.spot,run.breakout=nil,nil,nil,nil,nil
+                if run.anim and t<run.anim.t+run.anim.point then run.anim,run.last_shot=nil,nil end
+                shared.kiting_until=t+0.26
+                if run.utility then
+                    run.utility.intent,run.utility.until_t="kite",t+0.38
+                    run.utility.at=nil
+                end
+                set_task("kite")
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function blocked_exits(hero,pos,t)
+    local s=run.breakout_stalls
+    if not s then return end
+    if s.hero~=hero or s.room~=run.encounter or t<s.t or t-s.t>2.65
+        or (s.x-pos.x)^2+(s.y-pos.y)^2>72^2 then
+        run.breakout_stalls=nil
+        return
+    end
+    return s
+end
+local function failed_bearing(s,a,t)
+    if not s then return false end
+    for i=1,#s do
+        local b=s[i]
+        if t-b.t<2.65 and math.cos(a-b.a)>0.88 then return true end
+    end
+    return false
+end
 function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	local ms=Enum.ModifierState
 	local phased=(ms.MODIFIER_STATE_NO_UNIT_COLLISION and NPC.HasState(hero,ms.MODIFIER_STATE_NO_UNIT_COLLISION))
 		or NPC.HasModifier(hero,"modifier_item_phase_boots_active") or NPC.HasModifier(hero,"modifier_item_spider_legs_active")
 		or (fight.has_relic and fight.has_relic(hero,"spectral_prowlers"))
 	local hull=NPC.GetHullRadius(hero) or 24
+    if phased then run.breakout_stalls=nil end
+    local stalls=blocked_exits(hero,pos,t)
 	local old=run.breakout
 	if old and (t>=old.until_t or (old.t and t<old.t) or old.room~=run.encounter) then
 		run.breakout,old=nil,nil
@@ -40459,6 +40793,7 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	local peel=run.peel
 	if not old and peel and peel.room==run.encounter and t>=peel.at and t<peel.until_t
 		and run.last_move and run.last_move.pos==peel.dest and (peel.dest-pos):Length2D()>78
+        and not failed_bearing(stalls,math.atan(peel.dest.y-pos.y,peel.dest.x-pos.x),t)
 		and (t-peel.at<0.24 or (NPC.IsRunning(hero) and (peel.pos-pos):Length2D()>24))
 		and breakout_lane(pos,peel.dest,near,hull,phased) and breakout_safe(hero,pos,peel.dest,hull,t) then
 		set_task("evade")
@@ -40481,7 +40816,13 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	end
 	local avoid=old and old.avoid
 	if old and old.dest then
-		local stalled=t-old.t>0.22 and fight.dist(pos.x,pos.y,old.pos.x,old.pos.y)<26
+		local stalled=t-(old.progress_t or old.t)>0.24 and not NPC.IsStunned(hero)
+        local remaining=fight.dist(pos.x,pos.y,old.dest.x,old.dest.y)
+        local baseline=old.remaining or fight.dist(old.pos.x,old.pos.y,old.dest.x,old.dest.y)
+        if remaining<=baseline-20 then
+            old.progress_t,old.remaining=t,remaining
+            stalled=false
+        end
 		if (pos-old.dest):Length2D()>38 and not stalled and breakout_lane(pos,old.dest,near,hull,phased)
 			and breakout_safe(hero,pos,old.dest,hull,t) then
 			set_task("breakout")
@@ -40490,11 +40831,18 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 		end
 		if stalled then
 			avoid=math.atan(old.dest.y-pos.y,old.dest.x-pos.x)
+            if not stalls then
+                stalls={hero=hero,room=run.encounter,x=pos.x,y=pos.y}
+                run.breakout_stalls=stalls
+            end
+            stalls.t=t
+            if #stalls>=6 then table.remove(stalls,1) end
+            stalls[#stalls+1]={a=avoid,t=t}
 			old={avoid=avoid,until_t=t+0.40,room=run.encounter}
 		end
 	end
 	run.breakout=avoid and old or nil
-	if run.utility and not avoid and hp and not (run.guard_zone or run.survive_boss or fight.busy(hero))
+	if run.utility and not avoid and not stalls and hp and not (run.guard_zone or run.survive_boss or fight.busy(hero))
 	    and run.utility.step(hero,pos,near,near,t,hp,false,0,false,0,nil,true,shut_count,RING,send,nil,breakout_lane,breakout_safe,phased) then
 	    return true
 	end
@@ -40508,7 +40856,7 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	for j=0,23 do
 		local a=j*math.pi/12
 		local ux,uy=math.cos(a),math.sin(a)
-		if not avoid or math.cos(a-avoid)<0.87 then
+		if (not avoid or math.cos(a-avoid)<0.87) and not failed_bearing(stalls,a,t) then
 			for _,dist in ipairs(distances) do
 				local dest=Vector(pos.x+ux*dist,pos.y+uy*dist,pos.z)
 				local gap,needs_phase=breakout_lane(pos,dest,near,hull,phased or try_phase)
@@ -40525,6 +40873,11 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 					if not plates.grid_ok(dest.x+ux*100,dest.y+uy*100,pos.z)
 					    or plates.tree_blocked_pt(dest.x+ux*100,dest.y+uy*100,64)
 					    or (plates.wall_blocked_xy and plates.wall_blocked_xy(dest.x+ux*100,dest.y+uy*100)) then score=score-160 end
+                    if stalls and #stalls>=2 then
+                        for i=1,#stalls do
+                            if t-stalls[i].t<2.65 and math.cos(a-stalls[i].a)>0.65 then score=score-160;break end
+                        end
+                    end
 					candidates[#candidates+1]={dest=dest,score=score,requires_item=needs_phase and not phased}
 				end
 			end
@@ -41485,7 +41838,12 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 	    or (press>=3 and blocked>=8 and (ranged or hp<0.75 or press>=4))
 	    or (run.style_auto and blocked>=6 and (press>=3 or walls>=2) and (ranged or hp<0.70 or stuck_bodies)))
 	if boxed or (run.style_auto and press>=2 and blocked>=5) then spot.crowded(hero,t) end
-	if finish and not boxed and t>=(shared.dodge_until or 0) and not is_tethered and hp>=0.35
+	if not (exit_rush or door_left or run.guard_zone or is_tethered or is_rooted or fight.brawl or run.minigame
+        or run.in_airlock or spot.active or shared.dc_spotlight_active or shared.dc_dodger_pending)
+        and shared.dc_dodger_native_active and run._dodger and t>=(shared.dodge_until or 0)
+        and not NPC.IsStunned(hero) and not fight.busy(hero)
+        and scope.contact_evade(hero,pos,units,close_u,t,ranged,attack_point(hero)) then return true end
+    if finish and not boxed and t>=(shared.dodge_until or 0) and not is_tethered and hp>=0.35
 		and not NPC.IsStunned(hero) and not NPC.HasState(hero,ms_st.MODIFIER_STATE_DISARMED)
 		and not fight.busy(hero) and not fight.largo_active(hero)
 		and spot.point_hazard(hx,hy,t)<0.8 and (not shared.danger_at or shared.danger_at(hx,hy)<0.8) then
@@ -41916,7 +42274,44 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		run.mv.escape=(label=="retreat" or label=="evade" or label=="breakout") and hp<=0.34 and (x-hx)^2+(y-hy)^2>95^2
 		run.spot = {x = x, y = y, until_t = t + 0.6}
 		local dest = Vector(x, y, pos.z)
-		if label=="approach" and scope.approaching(hero,dest,t) then return true end
+		if label=="approach" and run.utility and not goal and not boxed and not exit_rush then
+            local c=run.contact
+            if c and c.hero==hero and c.t==t and c.n>0 then
+                local len=math.max(1,fight.dist(hx,hy,x,y))
+                local scale=math.min(1,c.ms*0.35/len)
+                local dx,dy=(x-hx)*scale,(y-hy)*scale
+                for j=1,c.n do
+                    local r=c.threats[j]
+                    local gap=math.sqrt((dx-r.x)^2+(dy-r.y)^2)
+                    if gap<r.d and gap<r.r and (ranged or r.impact<point+0.45) then
+                        local near_edge=math.max(0,r.d-r.r)
+                        if near_edge>48 then
+                            dest=Vector(hx+(x-hx)*near_edge/len,hy+(y-hy)*near_edge/len,pos.z)
+                            run.spot.x,run.spot.y=dest.x,dest.y
+                        else
+                            local side
+                            for sign=-1,1,2 do
+                                local sx=hx-sign*(y-hy)*135/len
+                                local sy=hy+sign*(x-hx)*135/len
+                                local candidate=Vector(sx,sy,pos.z)
+                                local hull=NPC.GetHullRadius(hero) or 24
+                                if (sx-hx-r.x)^2+(sy-hy-r.y)^2>r.d*r.d
+                                    and breakout_lane(pos,candidate,close_u,hull,false)
+                                    and breakout_safe(hero,pos,candidate,hull,t) then
+                                    side=candidate
+                                    break
+                                end
+                            end
+                            if not side then run.spot=nil;return false end
+                            dest=side
+                            run.spot.x,run.spot.y=side.x,side.y
+                        end
+                        break
+                    end
+                end
+            end
+        end
+        if label=="approach" and scope.approaching(hero,dest,t) then return true end
 		local last = run.last_move
 		if not scope.combat_move_active(hero,last,dest,t) then
 			local sent,actual,redirected = order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, dest)
@@ -55711,6 +56106,55 @@ return function(scope)
         end
         return total+max(0,close-1)^2*0.32
     end
+    -- In a crowd the six closest units can all be behind us. Project
+    -- everyone nearby once, then reuse their positions across exit sectors.
+    local pack={}
+    for i=1,64 do pack[i]={} end
+    local function prepare_pack(units,pos)
+        local n=0
+        for i=1,#units do
+            local u=units[i]
+            if u.visible~=false and not (u.decoy or u.is_anchor or u.prio_destroy or u.attack_only) then
+                local x,y=u.x-pos.x,u.y-pos.y
+                local d=x*x+y*y
+                if d<=540*540 then
+                    local vx,vy=u.vx or 0,u.vy or 0
+                    local v2=vx*vx+vy*vy
+                    if v2>550*550 then local k=550/sqrt(v2);vx,vy=vx*k,vy*k end
+                    n=n+1
+                    local r=pack[n]
+                    r.x,r.y=x+vx*0.10,y+vy*0.10
+                    r.vx,r.vy=vx,vy
+                    r.tx,r.ty=x+vx*0.55,y+vy*0.55
+                    r.radius=(u.hull or 24)+32
+                    r.weight=u.ally_engaged and not u.on_me and 0.55 or u.big and 1.4 or 1
+                end
+            end
+        end
+        return n
+    end
+    local function pack_cost(n,ux,uy,len,ms)
+        local risk=0
+        local horizon=min(0.52,len/ms)
+        local sx,sy=ux*ms,uy*ms
+        local dx,dy=ux*len,uy*len
+        for i=1,n do
+            local r=pack[i]
+            local ax,ay=sx-r.vx,sy-r.vy
+            local dot=r.x*ax+r.y*ay
+            if dot>0 then
+                local t=min(horizon,dot/max(1,ax*ax+ay*ay))
+                local x,y=r.x-ax*t,r.y-ay*t
+                local d=x*x+y*y
+                if d<r.radius*r.radius then risk=risk+2.6*r.weight
+                elseif d<105*105 then risk=risk+0.48*r.weight end
+            end
+            local a,b=r.tx-dx,r.ty-dy
+            local d=a*a+b*b
+            if d<210*210 then risk=risk+(1-d/44100)*0.63*r.weight end
+        end
+        return risk
+    end
     local function mark(action,t)
         A.intent,A.until_t=action,t+0.48
     end
@@ -55740,10 +56184,13 @@ return function(scope)
         local option_count = 0
         if boxed or unsafe_stay or base>0.15 or blocked>=5 then
             local ms=max(100,min(650,NPC.GetMoveSpeed(hero) or 320))
-            local step=light and 2 or 1
+            local dense=(boxed or blocked>=5 or base>0.15) and #units>=10
+            local pack_count=dense and prepare_pack(units,pos) or 0
+            local parked=(not boxed and pack_count>0) and pack_cost(pack_count,0,0,ms*0.52,ms) or 0
+            local step=light and not boxed and 2 or 1
             for sector=1,12,step do
                 local i=sector
-                if light and not A.open[i] then i=i+1 end
+                if step==2 and not A.open[i] then i=i+1 end
                 if A.open[i] then
                     local ux,uy=ring.cos[i],ring.sin[i]
                     local first=boxed and 2 or 1
@@ -55752,7 +56199,9 @@ return function(scope)
                         local dx,dy=ux*len,uy*len
                         local risk=simulate(n,dx,dy,min(1,ms*0.18/len),min(1,ms*0.43/len),false,point,light)
                         local score=-weight*risk-(j==1 and 0.12 or 0.38)
-                        if urgent and not light and #units>=3 and #units<=12 then
+                        if pack_count>0 then
+                            score=score+parked-pack_cost(pack_count,ux,uy,len,ms)
+                        elseif urgent and not light and #units>=3 and #units<=12 then
                             score=score-min(4,navigation.pack_pressure(pos.x,pos.y,pos.x+dx,pos.y+dy,units))*0.30
                         end
                         if not boxed then score=score+bias[offset+1+j] end
@@ -55928,7 +56377,7 @@ do
 
     function spot.crowded(hero,t)
         run.style_pressure_until=t+0.75
-        if run.style_auto and active~=0 then spot.update_style(hero,t,true) end
+        if selected==3 and active~=0 then spot.update_style(hero,t,true) end
     end
 
     local function adaptive(hero,t,hp,hit)
@@ -55955,14 +56404,20 @@ do
         end
         stopped = nil
         local mode, reason = value, nil
-        if value == 3 or value == 4 then
+        if value==4 then
             run.style_auto=true
-            if value==4 then
-                run.utility=scope.utility
-                run.utility.tick(hero,t)
-            end
+            run.utility=scope.utility
+            run.utility.tick(hero,t)
+            scope.experience.sample(hero,t,scope.hp_frac(hero))
+            sampled=t
+            if active~=4 then run.next_think=0 end
+            active=4
+            fight.careful,run.greedy=false,false
+            ui.show_style(4,4,nil,run.utility.intent)
+            return
+        elseif value==3 then
+            run.style_auto=true
             local hp = scope.hp_frac(hero)
-            if value==4 then scope.experience.sample(hero,t,hp) end
             local hit = prev_hp and t-sampled <= 0.6 and prev_hp-hp >= 0.12
             local danger = run.style_pressure_until and t < run.style_pressure_until
             if sampled and t-sampled < 0.30 and (active == 0 or (hp >= 0.55 and not hit and not danger)) then return end
@@ -56430,13 +56885,13 @@ do
         "Держит обычную дистанцию. Если включён фарм у выхода, может добивать врагов до 10 секунд.",
         "Сближается со слабыми группами при высоком здоровье. Если включён фарм у выхода, может задержаться до 25 секунд.",
         "Сам выбирает один из трёх стилей. Учитывает здоровье, ману, полученный урон, врагов, союзников и сложность. При угрозе отходит раньше.",
-        "Сравнивает атаку, отход и смену позиции. Прогнозирует движение врагов до 2 секунд. Уклонение V4 имеет приоритет. Учится по урону, отходам и смертям отдельно для каждого героя."
+        "Самостоятельный режим без переключения пресетов. Сравнивает атаку, отход и смену позиции. Прогнозирует движение врагов до 2 секунд. Уклонение V4 имеет приоритет. Учится по урону, отходам и смертям отдельно для каждого героя."
     } or {
         "Backs away from crowds earlier and saves expensive spells. Skips farming at the exit.",
         "Uses normal spacing. Can farm at the exit for up to 10 seconds if enabled.",
         "Closes in on weak groups at high health. Can farm at the exit for up to 25 seconds if enabled.",
         "Chooses among the other three styles based on health, mana, recent damage, enemies, allies and difficulty.",
-        "Scores attacks, kiting and escape routes using up to two seconds of enemy motion. V4 takes priority. Learns from damage, movement and deaths per hero."
+        "Independent of presets. Scores attacks, kiting and escape routes using up to two seconds of enemy motion. V4 takes priority. Learns from damage, movement and deaths per hero."
     }
     local hints = ru and {
         "Раньше отходит, бережёт ману",
@@ -56511,7 +56966,7 @@ do
             state:ToolTip(tips[choice+1])
         elseif choice==4 then
             state:ForceLocalization((ru and "ИИ · " or "AI · ")..(actions[action] or modes[active+1]))
-            state:ToolTip(modes[active+1].." — "..(reasons[reason] or "").."\n"..tips[5])
+            state:ToolTip(tips[5])
         else
             local prefix = choice == 3 and (ru and "Авто → " or "Auto → ") or (ru and "Сейчас · " or "Active · ")
             state:ForceLocalization(prefix..modes[active+1])
