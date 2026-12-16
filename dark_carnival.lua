@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.72"
+local DC_VERSION = "3.8.73"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -4117,6 +4117,7 @@ local PREDICT_CONES = {
 	dark_carnival_sven_automaton_cleave_wave     = 640,
 	dark_carnival_life_stealer_automaton_swipe   = 530,
 	dark_carnival_cogliacci_whip                 = 520,
+	giant_clown_melee_smash                      = 480,
 	giga_clown_melee_smash                       = 440,
 	giga_frog_melee_smash                        = 430,
 	dark_carnival_gaoler_melee_smash             = 460,
@@ -4228,11 +4229,15 @@ local function collect_enemies(hero, hpos, want_anchor, gt, reuse)
 				local pred_y = p.y + math.max(-340, math.min(340, vy * 0.45))
 				local efx, efy = nil, nil
 				local ready_cone_r = 0
-				if is_ch or is_heavy or is_enr then
+				local giant=NPC.GetUnitName and NPC.GetUnitName(e)=="npc_dota_giant_melee_clown"
+                if giant or is_ch or is_heavy or is_enr then
 					efx, efy = ent_facing(e)
 				end
 				-- Predictive skill readiness: detect bosses/elites whose fast lethal cone/smash has CD <= 0.65s!
-				if is_heavy and NPC.GetAbilityByIndex and Ability and Ability.GetCooldown then
+				if giant and NPC.GetAbility and Ability and Ability.GetCooldown then
+                    local ab=NPC.GetAbility(e,"giant_clown_melee_smash")
+                    if ab and (Ability.GetCooldown(ab) or 99)<=0.85 then ready_cone_r=PREDICT_CONES.giant_clown_melee_smash end
+                elseif is_heavy and NPC.GetAbilityByIndex and Ability and Ability.GetCooldown then
 					for slot = 0, 5 do
 						local ok_a, ab = pcall(NPC.GetAbilityByIndex, e, slot)
 						if ok_a and ab and Entity.IsAbility(ab) and not (Ability.IsPassive and Ability.IsPassive(ab)) then
@@ -10730,6 +10735,7 @@ function H.smash_info(mod, mn)
 	local has_caster, caster = pcall(Modifier.GetCaster, mod)
 	local unit = has_caster and caster and safe_uname(caster) or nil
 	if not name then name = smash_by_unit[unit] end
+	if not name and mn:find("giant_clown_melee_smash",1,true) then name="giant_clown_melee_smash" end
 	if not name and mn:find("giga_clown_melee_smash",1,true) then name = "giga_clown_melee_smash" end
 	if not name and mn:find("giga_frog_melee_smash",1,true) then name = "giga_frog_melee_smash" end
 	if not name and mn:find("gaoler_melee_smash",1,true) then name = "dark_carnival_gaoler_melee_smash" end
@@ -10860,6 +10866,12 @@ function H.on_modifier_create(npc, mod, updating)
 		-- independent and actionable through the damage frame.
 		local id = "th:" .. tostring(Entity.GetIndex(npc)) .. ":" .. rule.pat
 		local impact = has_die and die_t or (t + 1.0)
+        if smash=="giant_clown_melee_smash" then
+            local prior=active[id]
+            if prior and prior.ability_name==smash and prior.t_hit>t and (prior.x-p.x)^2+(prior.y-p.y)^2<32^2 then
+                impact=math.min(impact,prior.t_hit)
+            end
+        end
 		active[id] = {
 			id=id, layer="think", sh="circle", t=TIER_HEAVY, dt="phys", bkb=true, cc=true,
 			x=p.x, y=p.y, z=p.z or 0, r=radius, t0=t, t_hit=impact, t_exp=impact+0.15,
@@ -12289,7 +12301,7 @@ local function eval_one(hz, px, py, t_eval, hull)
 		return false,99,0
 	end
 	if sh == "circle" or sh == "zone" or sh == "wheel_proj" then
-		local rad = (hz.gaoler and H.escape.shock_radius(hz,t_eval) or hz.r or 200) + hull + (hz.wheel and H.WHEEL_PAD or 0)
+		local rad = (hz.gaoler and H.escape.shock_radius(hz,t_eval) or hz.r or 200) + hull + (hz.wheel and H.WHEEL_PAD or (hz.ability_name=="giant_clown_melee_smash" and 32 or 0))
 		local dx, dy = px - hx, py - hy
 		local d2 = dx * dx + dy * dy
 		if d2 >= rad * rad then return false, 99, 0 end
@@ -36710,7 +36722,8 @@ local function stage_step(hero)
                     walk_to(away,false)
                     return true
                 end
-                if eff_d<2100 and left>2 and #units>=3 and scope.gate_escape(hero,pos,units,t_fl,hold,hp_now,false) then return true end
+                if left>2 and #units>0 and not carrying_crystal(hero)
+                    and scope.gate_escape(hero,pos,units,t_fl,hold,hp_now,false,eff_d>=2100 or #units<3) then return true end
                 if advance and free_wave then
                     local aim=waypoint(pos,hold) or hold
                     shared.goal={x=aim.x,y=aim.y,until_t=t_fl+0.6}
@@ -37482,13 +37495,28 @@ end
 -- Always prefers teleporting close to the stage EXIT (open door, exit hold, direction hint, or the
 -- forward-most living ally), stepping back progressively if the server rejects a spot near a closed gate.
 -- Prefer a reachable, open landing over a short distance to the arch.
-function plates.safe_landing(hero,center,rings,goal,units)
+-- Keep closed-door revives on the arena side of the observed spawn boundary.
+function plates.landing_depth(exit)
+    local base=run.stage_start_pos or run.safe
+    if not base or not exit then return end
+    local x,y=base.x-exit.x,base.y-exit.y
+    if math.max(math.abs(x),math.abs(y))<900 then return end
+    if math.abs(x)>math.abs(y)*1.5 then return x<0 and -1 or 1,0 end
+    if math.abs(y)>math.abs(x)*1.5 then return 0,y<0 and -1 or 1 end
+end
+function plates.safe_landing(hero,center,rings,goal,units,exit)
+    local ax,ay=plates.landing_depth(exit)
+    local boundary=run.spawn_bound
+    local inset=735
+    if ax and boundary and boundary.stage==run.stage_start_at and boundary.room==run.encounter
+        and (boundary.exit-exit):Length2D()<100 then inset=boundary.inset end
     local bins={}
     for _,radius in ipairs(rings) do
         for i=1,(radius==0 and 1 or 12) do
             local x,y=center.x+radius*RING.cos[i],center.y+radius*RING.sin[i]
+            local depth=ax and ((x-exit.x)*ax+(y-exit.y)*ay)
             local p=Vector(x,y,center.z)
-            if GridNav.IsTraversable(p) and not shared.blocked_at(x,y) and not plates.tree_blocked_pt(x,y,55) then
+            if (not depth or depth>=inset) and GridNav.IsTraversable(p) and not shared.blocked_at(x,y) and not plates.tree_blocked_pt(x,y,55) then
                 local hazard=shared.danger_at and shared.danger_at(x,y) or 0
                 local score=(p-goal):Length2D()/210+math.max(0,hazard)*80
                 local crowded=hazard>=0.5
@@ -37588,6 +37616,19 @@ local function revive_spot(hero, center, rings, goal, goal_w, units, arena)
 	return best, best_c
 end
 
+function plates.check_spawn(v,pos)
+    run.breakout,run.peel,run.escape_watch,run.breakout_stalls,run.contact=nil,nil,nil,nil,nil
+    run.last_move,run.walk,run.path,run.nav_eta,run.nav_stick,run.walk_detour,run.walk_direct=nil,nil,nil,nil,nil,nil,nil
+    run.progress,run.exit_route,run.gate_flank,run.flee_lock,run.mv,run.spot=nil,nil,nil,nil,nil,nil
+    if not v or not v.exit or v.room~=run.encounter or v.stage~=run.stage_start_at then return end
+    local ax,ay=plates.landing_depth(v.exit)
+    if not ax then return end
+    local shift=(pos.x-v.to.x)*ax+(pos.y-v.to.y)*ay
+    local d=(pos.x-v.exit.x)*ax+(pos.y-v.exit.y)*ay
+    if shift>100 and d>=560 and d<=1150 then
+        run.spawn_bound={stage=v.stage,room=v.room,exit=v.exit,inset=math.max(735,d+120)}
+    end
+end
 function ext.revive_pending(t,fell)
 	if not run.revive_cast then return false end
 	local age=t-(run.revive_at or t)
@@ -37650,7 +37691,8 @@ local function pick_revive(hero)
 				anchor = Vector(goal.x + (fell.x - goal.x) / d * 240, goal.y + (fell.y - goal.y) / d * 240, goal.z)
 			end
 			local rings = {220,480,780,1120,1530,1980,2450}
-			local b, bc = revive_spot(hero, anchor, rings, goal)
+			local door=not gate_open and is_survive_wave and run.hold and run.hold.exit
+            local b,bc=plates.safe_landing(hero,anchor,rings,goal,fight.enemies(hero,anchor,5000),door or nil)
 			return b, bc, "exit"
 		elseif s == 2 and goal and (goal - fell):Length2D() > 900 then
 			-- Tier 2: inset 1100u ahead of the exit toward us (safe if exit arch itself is restricted)
@@ -37690,7 +37732,8 @@ local function pick_revive(hero)
 	if not best then return end
 	if order(ORDER.DOTA_UNIT_ORDER_CAST_POSITION,nil,best,ab)==false then return end
 	run.revive_cast,run.revive_at,run.revive_done_at=tag_name,t,nil
-	run.revive_target={from=fell,to=best}
+	run.revive_target={from=fell,to=best,room=run.encounter,stage=run.stage_start_at,
+        exit=not gate_open and is_survive_wave and run.hold and run.hold.exit or nil}
 	local goal_lbl = boss_mid and "arena" or "exit"
 	local dex = goal and string.format(", %.0f from %s", (best - goal):Length2D(), goal_lbl) or ""
 	log("revive spot", string.format("[%s] %.0f,%.0f (%.0f from body%s, cost %.1f)",
@@ -37807,6 +37850,7 @@ local function think(hero)
 		return
 	end
 	if run.was_dead then
+        plates.check_spawn(run.revive_target,Entity.GetAbsOrigin(hero))
 		run.was_dead,run.revived,run.revive_cast,run.revive_step,run.revive_done_at,run.revive_target=false,now(),nil,0,nil,nil
 	end
 	if fight.ship_pending(hero,TAG) and (fight.busy(hero) or ext.ship_followup(hero)) then return end
@@ -41189,9 +41233,12 @@ function scope.escape_progress(hero,pos,t,locked)
     if dx*dx+dy*dy<48^2 then run.escape_watch=nil;return end
     local a=math.atan(dy,dx)
     if not p or p.hero~=hero or p.room~=run.encounter or t<p.t or t-p.t>0.75
-        or (p.x-pos.x)^2+(p.y-pos.y)^2>=22^2 or math.cos(p.a-a)<0.80 then
+        or (p.x-pos.x)^2+(p.y-pos.y)^2>=22^2 then
         run.escape_watch={x=pos.x,y=pos.y,t=t,a=a,room=run.encounter,hero=hero}
         return
+    end
+    if math.cos(p.a-a)<0.80 then
+        p.prev,p.a=p.a,a
     end
     if t-p.t<0.32 then return end
     local s=blocked_exits(hero,pos,t)
@@ -41203,6 +41250,10 @@ function scope.escape_progress(hero,pos,t,locked)
     if not failed_bearing(s,p.a,t) then
         if #s>=6 then table.remove(s,1) end
         s[#s+1]={a=p.a,t=t,wide=true}
+    end
+    if p.prev and not failed_bearing(s,p.prev,t) then
+        if #s>=6 then table.remove(s,1) end
+        s[#s+1]={a=p.prev,t=t}
     end
     run.escape_watch,run.breakout,run.peel,run.flee_lock,run.mv,run.spot=nil,nil,nil,nil,nil,nil
     if run.contact then run.contact.dest=nil end
@@ -41395,8 +41446,12 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 		return true
 	end
 	local avoid=old and old.avoid
-	if old and old.dest then
-		local stalled=t-(old.progress_t or old.t)>0.24 and not NPC.IsStunned(hero)
+	if old and old.dest and run.utility and run.escape_map and run.escape_map.surge and run.utility.map_cost then
+        local k=math.floor(math.atan(old.dest.y-pos.y,old.dest.x-pos.x)*6/math.pi+0.5)%12+1
+        if run.utility.map_cost[k]>=4 then old,run.breakout=nil,nil end
+    end
+    if old and old.dest then
+        local stalled=t-(old.progress_t or old.t)>0.24 and not NPC.IsStunned(hero)
         local remaining=fight.dist(pos.x,pos.y,old.dest.x,old.dest.y)
         local baseline=old.remaining or fight.dist(old.pos.x,old.pos.y,old.dest.x,old.dest.y)
         if remaining<=baseline-20 then
@@ -42255,8 +42310,71 @@ function scope.guard_eggs(units,pos,hp)
 	return out
 end
 
-function scope.gate_escape(hero,pos,units,t,goal,hp,stalled)
-    if not run.utility or run.minigame or run.in_airlock or fight.brawl or spot.active
+-- Predict cuts across the next two steps without another world scan.
+function scope.pack_forecast(pos,units,t)
+    local m=run.escape_map
+    if not m or not run.utility or not m.cost then return false end
+    if m.pack_t==m.t then return m.surge end
+    m.pack_t,m.surge=m.t,false
+    local closing,inside,giant=0,0,false
+    local list=m.attackers or {}
+    m.attackers=list
+    local n=0
+    for _,u in ipairs(units) do
+        if not (u.decoy or u.visible==false or u.prio_destroy or u.attack_only or u.ally_engaged and not u.on_me) then
+            local x,y=u.x-pos.x,u.y-pos.y
+            local dx,dy=x+(u.vx or 0)*0.78,y+(u.vy or 0)*0.78
+            local d,f=x*x+y*y,dx*dx+dy*dy
+            if math.min(d,f)<800^2 then
+                local heavy=u.name=="npc_dota_giant_melee_clown"
+                if heavy and math.min(d,f)<565^2 then
+                    local ab=NPC.GetAbility and NPC.GetAbility(u.npc,"giant_clown_melee_smash")
+                    local cd=ab and Ability.GetCooldown(ab)
+                    heavy=not cd or cd<=0.85 or (Ability.IsInAbilityPhase and Ability.IsInAbilityPhase(ab))
+                    if heavy then giant=true end
+                else heavy=false end
+                if not u.ranged and not u.caster_boss then
+                    if d<355^2 then inside=inside+1 end
+                    if f<450^2 and f+90^2<d then closing=closing+1 end
+                end
+                if n<24 or heavy then
+                    n=math.min(24,n+1)
+                    local a=list[n] or {}
+                    list[n]=a
+                    a.x,a.y,a.fx,a.fy,a.heavy=x,y,dx,dy,heavy
+                end
+            end
+        end
+    end
+    m.surge=giant or closing>=4 or inside>=5 or (closing>=2 and inside>=2)
+    local gate=not run.backstage_since and not run.backstage_open and run.hold and run.hold.exit
+    local ax,ay=plates.landing_depth(gate)
+    local depth=ax and ((pos.x-gate.x)*ax+(pos.y-gate.y)*ay)
+    if depth and (depth<380 or depth>990 or math.abs((pos.x-gate.x)*ay-(pos.y-gate.y)*ax)>1650) then depth=nil end
+    if n<3 and not giant and not depth then return false end
+    for j=1,12 do
+        local ux,uy=RING.cos[j],RING.sin[j]
+        local score=0
+        for k=1,n do
+            local a=list[k]
+            local dx,dy=(a.x+a.fx)*0.5-ux*145,(a.y+a.fy)*0.5-uy*145
+            local sx,sy=a.fx-ux*305,a.fy-uy*305
+            local d=math.min(dx*dx+dy*dy,sx*sx+sy*sy)
+            if a.heavy and d<500^2 then score=score+4*(1-d/500^2) end
+            if d<295^2 then score=score+1.6*(1-d/295^2) end
+            if score>=7 then break end
+        end
+        -- Closed curtain can be transparent to GridNav. Prefer moving along it or back into the room.
+        local margin=depth and depth+305*(ux*ax+uy*ay)
+        local wall=margin and margin<math.min(650,depth-24)
+        m.cost[j]=m.cost[j]+math.min(7,score)+(wall and 8 or 0)
+    end
+    return m.surge
+end
+
+
+function scope.gate_escape(hero,pos,units,t,goal,hp,stalled,forecast_only)
+    if not run.utility or run.guard_zone or run.minigame or run.in_airlock or fight.brawl or spot.active
         or shared.dc_spotlight_active or shared.dc_dodger_pending or t<(shared.dodge_until or 0)
         or NPC.IsStunned(hero) or NPC.HasState(hero,Enum.ModifierState.MODIFIER_STATE_ROOTED)
         or fight.busy(hero) then return false end
@@ -42273,33 +42391,21 @@ function scope.gate_escape(hero,pos,units,t,goal,hp,stalled)
             end
         end
     end
-    if pack<3 and not stalled then return false end
+    if pack<3 and not stalled and not forecast_only then return false end
     scope.scan_escape(pos,t)
+    local surge=scope.pack_forecast(pos,units,t)
+    if forecast_only and not surge then return false end
     local near,press,blocked,walls=pressure_ring(pos,units)
     local i=math.floor(math.atan(gy,gx)*6/math.pi+0.5)%12+1
     local cost=run.utility.map_cost
-    if not stalled and front<2 and walls<3 and press<2 and (not cost or cost[i]<2.5) then return false end
+    if not surge and not stalled and front<2 and walls<3 and press<2 and (not cost or cost[i]<2.5) then return false end
     -- Limit voluntary flanks so an open gate cannot trigger endless circling.
     local flank=run.gate_flank
     if not flank or flank.stage~=run.stage_start_at or flank.room~=run.encounter or t<flank.t or t-flank.t>1.45 then
         flank={stage=run.stage_start_at,room=run.encounter,t=t}
         run.gate_flank=flank
-    elseif not stalled and t-flank.t>0.72 and press<2 then return false end
+    elseif not surge and not stalled and t-flank.t>0.72 and press<2 then return false end
     scope.escape_progress(hero,pos,t,false)
-    if cost and run.escape_map.pack_t~=run.escape_map.t then
-        run.escape_map.pack_t=run.escape_map.t
-        for j=1,12 do
-            local x,y=pos.x+RING.cos[j]*450,pos.y+RING.sin[j]*450
-            local n=0
-            for _,u in ipairs(units) do
-                if (x-u.x-(u.vx or 0)*0.8)^2+(y-u.y-(u.vy or 0)*0.8)^2<310^2 then
-                    n=n+1
-                    if n>=3 then break end
-                end
-            end
-            cost[j]=math.min(14,cost[j]+n*1.25)
-        end
-    end
     shared.goal={x=goal.x,y=goal.y,until_t=t+0.6}
     return scope.breakout_step(hero,pos,near,t,goal,nil,blocked)
 end
@@ -42472,6 +42578,7 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 	scope.escape_progress(hero,pos,t,is_rooted or is_tethered or NPC.IsStunned(hero) or fight.busy(hero)
         or exit_rush or run.minigame or run.in_airlock or spot.active)
     scope.scan_escape(pos,t)
+    if run.utility and not exit_rush then scope.pack_forecast(pos,units,t) end
     local close_u,press,blocked,walls=pressure_ring(pos,units)
     local jam=blocked_exits(hero,pos,t)
     if jam and run.utility then
@@ -42919,10 +43026,10 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		run.mv.escape=(label=="retreat" or label=="evade" or label=="breakout") and hp<=0.34 and (x-hx)^2+(y-hy)^2>95^2
 		run.spot = {x = x, y = y, until_t = t + 0.6}
 		local dest = Vector(x, y, pos.z)
-		if not goal and not exit_rush and (label=="kite" or label=="retreat" or label=="evade")
+		if (not goal or run.utility) and not exit_rush and (label=="kite" or label=="retreat" or label=="evade" or label=="breakout")
             and failed_bearing(blocked_exits(hero,pos,t),a,t) then
             run.mv,run.spot=nil,nil
-            return scope.breakout_step(hero,pos,close_u,t,nil,hp,blocked)
+            return scope.breakout_step(hero,pos,close_u,t,retreat_hint or goal or anchor,hp,blocked)
         end
         if label=="approach" and run.utility and not goal and not boxed and not exit_rush then
             local c=run.contact
