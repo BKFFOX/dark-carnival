@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.74"
+local DC_VERSION = "3.8.75"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -6714,8 +6714,11 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 	local b_mult = count_nearby_barrage(hx, hy)
 	local function filter_fn(hz, tti)
 		if hz.sh == "tracking" then return false end
-		local want = should_dodge(hz, tti, def, diff or 3, rush_door, b_mult)
-		return want
+        local want,why = should_dodge(hz, tti, def, diff or 3, rush_door, b_mult)
+        if why=="tank_chip" and not rush_door and context and context.feedback and context.feedback.reconsider then
+            return context.feedback.reconsider(hz)
+        end
+        return want
 	end
 
 	-- If already inside a hazard, let D.tick() handle escape
@@ -6902,11 +6905,19 @@ function D.tick(hero, ctx)
 	WHEEL_ORDER.lag = math.max(WHEEL_DELAY, math.min(0.18, live_lat + 0.05))
 	WHEEL_ORDER.other_ms=def.other_ms
 
-	local tank_reason = nil
-	local b_mult = count_nearby_barrage(hx, hy)
+    local at_hero=true
+    local adapt=not rush_door and ctx and ctx.feedback
+    local tank_reason = nil
+    local b_mult = count_nearby_barrage(hx, hy)
 	local function filter_fn(hz, tti)
 		local want, why = should_dodge(hz, tti, def, diff, rush_door, b_mult)
-		if not want and not tank_reason then tank_reason = why end
+        if why=="tank_chip" and adapt and adapt.reconsider then
+            if adapt.reconsider(hz) then return true end
+            if at_hero and can_walk and not D.commit and hz.source_idx and hz.sh~="zone" and tti and tti>=0.17 and tti<=1.5 then
+                adapt.sent(hz,def.gt,hero,false,true)
+            end
+        end
+        if not want and not tank_reason then tank_reason = why end
 		return want
 	end
 
@@ -6920,6 +6931,7 @@ function D.tick(hero, ctx)
 	end
 	local cm=ctx and ctx.cm_enabled and ctx.cm_escape and can_walk and ctx_reason=="ok" and not rush_door
 	local q = HAZ.query(hx, hy, def.gt, filter_fn, 0)
+    at_hero=false
 	if ctx and ctx.exit_shot and (q.outside_safe or q.spread or q.danger>0)
 		and ctx.exit_shot(hero,def.gt,"dc_selfplay") then
 		D.commit,D.pending,last_move_x,last_move_y=nil,nil,nil,nil
@@ -7527,7 +7539,8 @@ function D.tick(hero, ctx)
 	elseif mobile_field and steering and q.outside_safe and D.end_field(hero,ctx,q) then
 		return true
 	end
-	local t_escape = t_reach + margin_s
+    local extra_lead=adapt and adapt.lead and adapt.lead(q.primary) or 0
+    local t_escape = t_reach + margin_s
 
 	-- 5) LAZY DODGE & ATTACK-SWING PRESERVATION:
 	--    Whenever ALL threats have 100%-authoritative physics/server timers (`all_exact_tti == true`):
@@ -7539,11 +7552,12 @@ function D.tick(hero, ctx)
 	local allow_lazy = not meteor(q.primary) and q.all_exact_tti and not incoming_ray and not urgent_shot and not (q.primary and q.primary.wheel)
 	local swing_rem = (ctx and tonumber(ctx.swing_rem)) or 0
 	local finish_swing = not meteor(q.primary) and not urgent_shot and not incoming_ray and (swing_rem > 0 and swing_rem <= 0.18) and not (q.primary and q.primary.wheel)
-		and q.min_tti > 0 and q.min_tti > t_escape + swing_rem + 0.04
+		and q.min_tti > 0 and q.min_tti > t_escape + swing_rem + 0.04 + extra_lead
 	if not (ctx and ctx.under_pressure) and not (best_pt and best_pt.escape_route) and (allow_lazy or finish_swing) and not D.commit and not q.spread and can_walk and best_pt and best_pt.safe
 		and not q.outside_safe and not spotlight_drift and not finishing_commit and not predictive_intercept
-		and q.min_tti > 0 and q.min_tti < 10 and (finish_swing or q.min_tti > t_escape + 0.14) then
-		local fw = math.max(0.02, q.min_tti - t_escape)
+		and q.min_tti > 0 and q.min_tti < 10 and (finish_swing or q.min_tti > t_escape + 0.14 + extra_lead) then
+        local fw = math.max(0.02, q.min_tti - t_escape - extra_lead)
+        if adapt and adapt.sent then adapt.sent(q.primary,def.gt,hero,true) end
 		D.state = "lazy"
 		D.pending = {tti = q.min_tti, free_window = fw, pt = best_pt, label = q.primary and q.primary.label or "?"}
 		shared.dc_dodger_pending = D.pending
@@ -38134,7 +38148,7 @@ local function selfplay_on_update_body()
     if Entity.IsAlive(hero) then
         spot.update_style(hero,t,ui.fight:Get())
     else
-        if run.utility then scope.experience.death(t) end
+        if run.utility or run.dodge_ai then scope.experience.death(t) end
         spot.pause_style("dead")
     end
 	local hidx = Entity.GetIndex(hero)
@@ -38218,7 +38232,7 @@ local function selfplay_on_update_body()
 			local dctx = run._dctx
 			if not dctx then dctx = {}; run._dctx = dctx end
 			-- Only stage bosses use the boss scoring profile.
-        dctx.feedback=run.utility and scope.experience or nil
+        dctx.feedback=run.dodge_ai and scope.experience or nil
 			dctx.is_boss = (spot.boss ~= nil and Entity.IsEntity(spot.boss) and Entity.IsAlive(spot.boss) and spot.is_stage_boss(spot.boss))
 			dctx.items = ui.items:Get()
 			dctx.exit_shot = run._is_hoodwink and fight.hw_evade or nil
@@ -38280,7 +38294,7 @@ local function selfplay_on_update_body()
                 and t>=last_walk.sent_t and last_walk.pos or nil
 			local v4clock=os.clock()
 			local took = dd.tick(hero, dctx)
-			if took and run.utility then scope.experience.interrupt() end
+			if took and (run.utility or run.dodge_ai) then scope.experience.interrupt() end
 			do
 			    local timing=scope.routines.combat_costs
 			    timing.current=os.clock()-v4clock
@@ -38670,6 +38684,7 @@ end
 
 function selfplay.OnGameEnd()
     run.escape_map,run.escape_watch,run.breakout_stalls=nil,nil,nil
+    scope.experience.finish()
     scope.experience.save()
     spot.pause_style("waiting")
     run.holding_combo = nil
@@ -41357,7 +41372,7 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
     local last=run.last_move
     c.walk=last and last.sent_t and t>=last.sent_t and t-last.sent_t<0.6
         and (t-last.sent_t<0.15 or NPC.IsRunning(hero)) and last.pos or nil
-    c.learning=run.utility and scope.experience or nil
+    c.learning=run.dodge_ai and scope.experience or nil
     c.group,c.lead=1,0
     if c.learning then
         local n=0
@@ -41406,8 +41421,11 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
                     c.moving=true
                     return true
                 end
-                local sent,actual=order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dest)
+                local sent,actual,redirected=order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dest)
                 if not sent then return false end
+                if run.utility and not redirected then
+                    scope.experience.direct("kite",t,scope.hp_frac(hero),pos,actual or dest,nil,#near)
+                end
                 c.dest,c.sent,c.moving=actual or dest,t,true
                 run.last_move={pos=c.dest,attack=false,sent_t=t,until_t=t+0.32,escape_order=true}
                 run.swing,run.flee_lock,run.mv,run.spot,run.breakout=nil,nil,nil,nil,nil
@@ -41452,10 +41470,13 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	if old and old.wait and not phased and t<old.wait then return true end
 	local function send(dest)
 		set_task("breakout")
-		local sent,actual=order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dest)
-		if not sent then return false end
-		dest=actual or dest
-		run.breakout={pos=pos,dest=dest,t=t,until_t=t+0.65,room=run.encounter}
+		local sent,actual,redirected=order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION,nil,dest)
+        if not sent then return false end
+        dest=actual or dest
+        if run.utility and not redirected then
+            scope.experience.direct("breakout",t,hp or scope.hp_frac(hero),pos,dest,shut_count or 0,#near)
+        end
+        run.breakout={pos=pos,dest=dest,t=t,until_t=t+0.65,room=run.encounter}
 		run.peel=nil
 		run.flee_lock,run.mv,run.spot,run.swing=nil,nil,nil,nil
 		if run.anim and t<run.anim.t+run.anim.point then run.anim,run.last_shot=nil,nil end
@@ -42368,7 +42389,8 @@ function scope.pack_forecast(pos,units,t)
         end
     end
     m.giant,m.closing=giant,closing
-    m.surge=giant or closing>=4 or inside>=5 or (closing>=2 and inside>=2)
+    local caution=scope.experience.risk()
+    m.surge=giant or closing>=(caution>=3 and 3 or 4) or inside>=(caution>=4 and 4 or 5) or (closing>=2 and inside>=2)
     local gate=not run.backstage_since and not run.backstage_open and run.hold and run.hold.exit
     local ax,ay=plates.landing_depth(gate)
     local depth=ax and ((pos.x-gate.x)*ax+(pos.y-gate.y)*ay)
@@ -42391,9 +42413,14 @@ function scope.pack_forecast(pos,units,t)
             end
         end
     end
+    local tx,ty=scope.experience.trap(m,pos)
     for j=1,12 do
         local ux,uy=RING.cos[j],RING.sin[j]
         local score=0
+        if tx and n>=3 then
+            local d=(tx-ux*305)^2+(ty-uy*305)^2
+            if d<420^2 and d<tx*tx+ty*ty then score=1.6*(1-d/420^2) end
+        end
         for k=1,n do
             local a=list[k]
             local dx,dy=(a.x+a.fx)*0.5-ux*145,(a.y+a.fy)*0.5-uy*145
@@ -42471,6 +42498,7 @@ function scope.counter_step(hero,pos,units,t,press,blocked,stalled)
         if start_swing(hero,target,t,point,units,false,true) then
             f.shot=t+math.max(0.25,point)
             if run.swing and run.swing.target==target then
+                scope.experience.direct("attack",t,scope.hp_frac(hero),pos,nil,blocked,#units)
                 f.hold=t+math.min(0.18,point)
                 f.next=t
             end
@@ -42505,6 +42533,7 @@ function scope.gate_escape(hero,pos,units,t,goal,hp,stalled,forecast_only)
     local surge=scope.pack_forecast(pos,units,t)
     if forecast_only and not surge then return false end
     local near,press,blocked,walls=pressure_ring(pos,units)
+    scope.experience.scene(t,#near,blocked)
     local i=math.floor(math.atan(gy,gx)*6/math.pi+0.5)%12+1
     local cost=run.utility.map_cost
     if not surge and not stalled and front<2 and walls<3 and press<2 and (not cost or cost[i]<2.5) then return false end
@@ -42690,6 +42719,7 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
     scope.scan_escape(pos,t)
     if run.utility and not exit_rush then scope.pack_forecast(pos,units,t) end
     local close_u,press,blocked,walls=pressure_ring(pos,units)
+    if run.utility then scope.experience.scene(t,#close_u,blocked) end
     local jam=blocked_exits(hero,pos,t)
     if jam and run.utility then
         for i=1,12 do
@@ -46002,8 +46032,12 @@ function selfplay.OnEntityHurt(data)
 	fight.kunkka_damage(data)
 	if not data or not data.target or not data.damage then return end
 	local hidx = run._hero_idx
-	if not hidx or Entity.GetIndex(data.target) ~= hidx then return end
-	if data.source and Entity.IsEntity(data.source) and Entity.IsNPC(data.source) then
+
+    if not hidx or Entity.GetIndex(data.target) ~= hidx then return end
+    if run.utility or run.dodge_ai then
+        scope.experience.damage(data,now(),tonumber(data.damage) or 0,math.max(1,Entity.GetMaxHealth(data.target)))
+    end
+    if data.source and Entity.IsEntity(data.source) and Entity.IsNPC(data.source) then
 		local sidx = Entity.GetIndex(data.source)
 		if sidx and sidx ~= hidx then
 			run.hurt_by = run.hurt_by or {}
@@ -46022,10 +46056,7 @@ function selfplay.OnEntityHurt(data)
 				end
 				p.now=p.now+amount
 				local capacity=math.max(1,Entity.GetMaxHealth(data.target))
-				if run.utility then
-                    scope.experience.hurt(amount,capacity)
-                    scope.experience.contact_hit(data,t)
-                end
+				if run.dodge_ai then scope.experience.contact_hit(data,t) end
 				if p.now+p.last>=capacity*0.15 then p.until_t=t+0.85 end
 			end
 		end
@@ -56751,6 +56782,40 @@ return function(scope)
         local obj=json:decode(s)
         assert(obj.version==1 and type(obj.heroes)=="table")
         assert(obj.pending_import==nil or type(obj.pending_import)=="table")
+        if obj.lessons~=nil then
+            assert(type(obj.lessons)=="table")
+            for key,r in pairs(obj.lessons) do
+                assert(type(key)=="string" and key:match("^[%w_]+$") and #key<=64 and type(r)=="table")
+                assert(type(r.spells)=="table" and type(r.caution)=="number" and r.caution>=0 and r.caution<=6)
+                assert(r.caution%1==0)
+                for _,v in ipairs({r.hits or -1,r.deaths or -1}) do
+                    assert(type(v)=="number" and v>=0 and v<=999999999 and v%1==0)
+                end
+                local n=0
+                for k,v in pairs(r.spells) do
+                    n=n+1
+                    assert(n<=16 and type(k)=="string" and #k<=96 and type(v)=="number" and v>=0 and v<=4 and v%1==0)
+                end
+                local d=r.last_death
+                if d then
+                    assert(type(d)=="table")
+                    for _,k in ipairs({"room","source","task","ability"}) do assert(d[k]==nil or type(d[k])=="string") end
+                    for _,k in ipairs({"x","y","damage","main_damage"}) do
+                        assert(d[k]==nil or (type(d[k])=="number" and math.abs(d[k])<1e12 and d[k]%1==0))
+                    end
+                end
+                if r.last_hit then assert(type(r.last_hit)=="table") end
+                local function valid(p)
+                    assert(type(p)=="table" and type(p.local_x)=="number" and type(p.local_y)=="number")
+                end
+                if r.trap then valid(r.trap) end
+                if r.previous then
+                    assert(type(r.previous)=="table" and #r.previous<=7)
+                    for _,p in ipairs(r.previous) do valid(p) end
+                end
+                if r.last_spell then assert(type(r.last_spell)=="string" and #r.last_spell<=96) end
+            end
+        end
         for key,h in pairs(obj.heroes) do
             assert(type(key)=="string" and #key<=64 and key:match("^[a-z0-9_]+$") and type(h)=="table")
             for name,r in pairs(h) do
@@ -56865,6 +56930,177 @@ return function(scope)
     for i=1,48 do E.bias[i]=0 end
     local first,count,damage,interrupted=1,0,0,0
     local hero_id,dirty,readable,last_ui,alive
+    -- Short damage history in memory. Persist summaries and bounded corrections.
+    local report,actor,room,stage,last_tick
+    local ring,head,used={},0,0
+    for i=1,48 do ring[i]={} end
+    local scene={}
+    local function reset_events()
+        head,used=0,0
+        scene.t,scene.clean,scene.last_hit,scene.next_loss=nil,nil,nil,nil
+        E.last_order=nil
+    end
+    local function change()
+        if db and readable and hero_id then
+            db.lessons=db.lessons or {}
+            db.lessons[hero_id]=report
+            queued=true
+        end
+    end
+    local function safe_name(fn,entity)
+        if not fn or not entity then return end
+        local ok,s=pcall(fn,entity)
+        if ok and type(s)=="string" and #s<=96 and s:match("^[%w_]+$") then return s end
+    end
+    local function where(entry,pos)
+        entry.room=run.encounter or "unknown"
+        entry.x,entry.y=nil,nil
+        entry.map,entry.local_x,entry.local_y=nil,nil,nil
+        if not pos then return end
+        entry.x,entry.y=floor(pos.x+0.5),floor(pos.y+0.5)
+        local m=run.escape_map
+        local r=m and m.room==run.encounter and m.stage==run.stage_start_at and m.template
+        if r and r.id and r.ox and r.oy then
+            entry.map,entry.local_x,entry.local_y=r.id,entry.x-r.ox,entry.y-r.oy
+        end
+    end
+    local function recent(t)
+        return scene.t and t>=scene.t and t-scene.t<0.7 and scene.room==run.encounter
+    end
+    function E.scene(t,n,blocked)
+        if not alive or not run.utility or run.minigame or run.in_airlock then return end
+        if not recent(t) then scene.clean=nil end
+        scene.t,scene.n,scene.blocked,scene.room=t,n,blocked,run.encounter
+        -- Only relax the caution level after sustained exposure without damage.
+        if n>=4 and not run.backstage_since and not run.backstage_open then
+            scene.clean=scene.clean or t
+            if t-scene.clean>=5 and report.caution>0 then
+                report.caution=report.caution-1
+                scene.clean=t
+                change()
+            end
+        else scene.clean=nil end
+    end
+    function E.risk()
+        if alive and report and run.utility and not run.backstage_since and not run.backstage_open then return report.caution end
+        return 0
+    end
+    function E.trap(m,pos)
+        if not alive or not run.utility or run.backstage_since or run.backstage_open or not report then return end
+        local r=m and m.template
+        local b=report.trap
+        if not b or not r or m.room~=run.encounter or m.stage~=run.stage_start_at or not r.ox or not r.oy then return end
+        if b.room~=run.encounter or b.map~=r.id then
+            b=nil
+            if not report.previous then return end
+            for _,old in ipairs(report.previous) do
+                if old.room==run.encounter and old.map==r.id then b=old;break end
+            end
+            if not b then return end
+        end
+        local x,y=r.ox+b.local_x-pos.x,r.oy+b.local_y-pos.y
+        if x*x+y*y<870^2 then return x,y end
+    end
+    function E.damage(data,t,amount,maxhp)
+        if not alive or not report or run.minigame or run.in_airlock or not actor or not data.target
+            or amount<=0 or data.source==data.target or run.encounter~=room or run.stage_start_at~=stage
+            or (last_tick and t<last_tick) then return end
+        if data.target~=actor and (not Entity.IsEntity(actor) or Entity.GetIndex(actor)~=Entity.GetIndex(data.target)) then return end
+        if data.source and Entity.IsEntity(data.source) and Entity.GetIndex(data.source)==Entity.GetIndex(data.target) then return end
+        if run.utility then E.hurt(amount,maxhp) end
+        head=head%48+1
+        used=min(48,used+1)
+        local h=ring[head]
+        h.at,h.damage=t,floor(amount+0.5)
+        h.source=safe_name(NPC.GetUnitName,data.source) or "unknown"
+        h.ability=data.ability and (safe_name(Ability.GetName,data.ability) or "unknown") or nil
+        local ok,pos=pcall(Entity.GetAbsOrigin,data.target)
+        if not ok then pos=nil end
+        local b=report.last_hit or {}
+        report.last_hit=b
+        where(b,pos)
+        b.at,b.damage,b.source,b.ability=floor(t*100)/100,h.damage,h.source,h.ability
+        b.task=run.task or "unknown"
+        b.blocked,b.nearby=nil,nil
+        if recent(t) then
+            b.nearby,b.blocked=scene.n,scene.blocked
+            scene.clean=nil
+            if not run.backstage_since and not run.backstage_open and scene.n>=4 and run.utility and
+                (scene.blocked>=5 or amount>=maxhp*0.08) and (not scene.next_loss or t>=scene.next_loss) then
+                report.caution=min(6,report.caution+1)
+                scene.next_loss=t+1.5
+            end
+        end
+        report.hits=min(999999999,report.hits+1)
+        change()
+    end
+    local function loss(t)
+        if not report then return end
+        local b={at=floor(t*100)/100,task=run.task or "unknown",damage=0,
+            source="unknown",gate=not not (run.backstage_since or run.backstage_open),combat=not not run.utility,dodge=not not run.dodge_ai}
+        local h=report.last_hit
+        if used>0 and h and h.room==run.encounter and h.x and t>=h.at and t-h.at<=0.35 then
+            b.room,b.x,b.y,b.map,b.local_x,b.local_y=h.room,h.x,h.y,h.map,h.local_x,h.local_y
+        else
+            local ok,pos=pcall(Entity.GetAbsOrigin,actor)
+            where(b,ok and pos or nil)
+        end
+        local by,peak={},0
+        for j=0,used-1 do
+            local h=ring[(head-j-1)%48+1]
+            if t>=h.at and t-h.at<=4 then
+                local id=h.source.."/"..(h.ability or "")
+                local total=(by[id] or 0)+h.damage
+                by[id]=total
+                b.damage=b.damage+h.damage
+                if j==0 then b.last_source,b.last_ability=h.source,h.ability end
+                if total>peak then b.source,b.ability,peak=h.source,h.ability,total end
+            end
+        end
+        b.main_damage=peak
+        if recent(t) then
+            b.nearby,b.blocked=scene.n,scene.blocked
+            if run.utility and not b.gate and b.damage>0 and b.nearby>=4 then
+                b.crowd=true
+                report.caution=min(6,report.caution+2)
+                if b.map and b.blocked>=6 then
+                    local prev=report.trap
+                    if prev and (prev.room~=b.room or prev.map~=b.map) then
+                        local list=report.previous or {}
+                        for i=#list,1,-1 do
+                            if list[i].room==b.room and list[i].map==b.map then table.remove(list,i) end
+                        end
+                        table.insert(list,1,prev)
+                        list[8]=nil
+                        report.previous=list
+                    end
+                    report.trap={room=b.room,map=b.map,local_x=b.local_x,local_y=b.local_y}
+                    b.trap=true
+                end
+            end
+        end
+        report.deaths=min(999999999,report.deaths+1)
+        report.last_death=b
+        change()
+    end
+    -- Learn per ability only on a matched dodge and matching damage event.
+    local function skill_hit(name)
+        if not report or type(name)~="string" or #name>96 or not name:match("^[%w_]+$") then return end
+        local a=report.spells
+        if not a[name] then
+            local n,smallest=0,nil
+            for key,level in pairs(a) do
+                n=n+1
+                if not smallest or level<a[smallest] then smallest=key end
+            end
+            if n>=16 then a[smallest]=nil end
+        end
+        a[name]=min(4,(a[name] or 0)+1)
+        report.last_spell=name
+        change()
+    end
+
+
     -- Per-hero contact timing, in 25 ms increments. No storage access on the combat path.
     local contact={hits=0,level={0,0},clean={0,0}}
     local function load_contact(key)
@@ -56890,13 +57126,13 @@ return function(scope)
         end
     end
     function E.contact_lead(group)
-        if alive and run.utility and not run.in_airlock and not run.minigame then
+        if alive and run.dodge_ai and not run.in_airlock and not run.minigame then
             return contact.level[group]*0.025
         end
         return 0
     end
     function E.contact_hit(data,t)
-        if not alive or not run.utility or run.in_airlock or run.minigame or data.ability or not data.source then return end
+        if not alive or not run.dodge_ai or run.in_airlock or run.minigame or data.ability or not data.source then return end
         local c=run.contact
         if not c or c.hero~=data.target or c.room~=run.encounter or t<c.t or t-c.t>0.25 then return end
         local v=c.track[data.source]
@@ -56908,7 +57144,7 @@ return function(scope)
         contact.dirty=true
     end
     function E.contact_clear(k)
-        if not alive or not run.utility or contact.level[k]==0 then return end
+        if not alive or not run.dodge_ai or contact.level[k]==0 then return end
         contact.clean[k]=contact.clean[k]+1
         if contact.clean[k]>=5 then
             contact.level[k],contact.clean[k]=contact.level[k]-1,0
@@ -56916,7 +57152,7 @@ return function(scope)
         contact.dirty=true
     end
 
-    -- The four families only influence tie-breaking between viable routes.
+    -- The four families affect route clearance. Per-spell experience also shortens optional waits.
     -- Keep feedback separate from the existing per-hero combat model.
     local clearance={0,0,0,0}
     local pending={}
@@ -56953,34 +57189,56 @@ return function(scope)
         end
     end
     function E.buffer(h)
-        if trained==0 or not alive or run.utility~=scope.utility then return 0 end
+        if trained==0 or not alive or not run.dodge_ai then return 0 end
         local k=family(h)
-        return k and clearance[k]*12 or 0
+        return k and (clearance[k]*12+max(0,((report and report.spells[h.ability_name]) or 0)-1)*6) or 0
     end
-    function E.sent(h,t,hero)
-        if not alive or not run.utility or run.in_airlock or run.minigame then return end
+    function E.lead(h)
+        if not alive or not run.dodge_ai or not family(h) or not report then return 0 end
+        return (report.spells[h.ability_name] or 0)*0.03
+    end
+    -- Only reconsider a small spatial hit after two confirmed errors.
+    -- Immunity, barriers, the exit and non-spatial effects keep their normal rules.
+    function E.reconsider(h)
+        return alive and run.dodge_ai and report and h and h.sh~="zone" and family(h)~=nil
+            and (report.spells[h.ability_name] or 0)>=2
+    end
+    function E.sent(h,t,hero,waiting,ignored)
+        if not alive or not run.dodge_ai or run.in_airlock or run.minigame then return end
         local k=family(h)
-        if not k or not h.id then return end
+        if not k or not h.id or hero~=actor or room~=run.encounter or stage~=run.stage_start_at then return end
         for i=1,6 do
             local p=pending[i]
-            if p.id==h.id and p.name==h.ability_name and p.hero==hero and t>=p.at and t-p.at<2.5 then return end
+            if p.id==h.id and p.name==h.ability_name and p.hero==hero and t>=p.at and t-p.at<2.5 then
+                if not ignored then
+                    if p.ignored then p.waiting=waiting==true end
+                    p.ignored=false
+                    if not waiting then p.waiting=false end
+                end
+                return
+            end
         end
         slot=slot%6+1
         local p=pending[slot]
         p.at,p.id,p.name,p.kind,p.hero,p.source,p.used=t,h.id,h.ability_name,k,hero,h.source_idx,false
+        p.waiting,p.ignored=waiting==true,ignored==true
         scope.shared.dc_feedback=E
     end
     function E.impact(rec,t,hero,source)
-        if not alive or not run.utility or run.in_airlock or run.minigame then return end
+        if not alive or not run.dodge_ai or run.in_airlock or run.minigame
+            or room~=run.encounter or stage~=run.stage_start_at or hero~=actor then return end
         for i=1,6 do
             local p=pending[i]
             if not p.used and p.hero==hero and p.id==rec.id and p.name==rec.name
                 and t>=p.at and t-p.at<=2.5 and rec.at>=p.at-0.09 and rec.first<=p.at+0.12
                 and not (source and p.source and source~=p.source) then
+                if p.ignored and (not source or source~=p.source) then return end
                 p.used=true
                 if t-p.at<0.16 or t-rec.at>0.20 or math.abs(rec.impact-t)>0.20 then return end
                 local k=p.kind
-                clearance[k]=min(4,clearance[k]+1)
+                if not p.ignored then clearance[k]=min(4,clearance[k]+1) end
+                skill_hit(p.name)
+                report.waited,report.ignored=p.waiting,p.ignored
                 trained=min(999999999,trained+1)
                 save_pending=true
                 return
@@ -56989,10 +57247,12 @@ return function(scope)
     end
     local function present()
         if ui.show_experience then
-            ui.show_experience(E.episodes,E.deaths,E.last,readable and root~="" and not failed,queued or dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact)
+            ui.show_experience(E.episodes,E.deaths,E.last,readable and root~="" and not failed,queued or dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact,report)
         end
     end
     function E.cancel()
+        reset_events()
+        actor,room,stage,last_tick,run.dodge_ai,E.combat=nil,nil,nil,nil,nil,nil
         run.contact=nil
         if scope.shared.dc_feedback==E then scope.shared.dc_feedback=nil end
         for i=1,6 do pending[i].id,pending[i].hero=nil,nil end
@@ -57044,6 +57304,7 @@ return function(scope)
             E.save()
             E.cancel()
             hero_id,dirty,readable=key,false,false
+            report=nil
             E.episodes,E.deaths,E.last,E.last_hp,E.last_zone=0,0,0,0,0
             for i=1,48 do E.bias[i]=0 end
             restore_steps(key)
@@ -57053,16 +57314,57 @@ return function(scope)
                 readable=ok and restore(v or "")
             end
         end
+        if not report then
+            report=(db and db.lessons and key and db.lessons[key]) or {hits=0,deaths=0,caution=0,spells={}}
+        end
+        actor,room,stage=hero,run.encounter,run.stage_start_at
+        run.dodge_ai=ui.ai_dodge:Get() and ui.native_dodge:Get()
         alive=true
         last_ui=nil
         present()
     end
+    -- One lifetime per controlled hero and combat room. V4 can run without the combat planner.
+    function E.tick(hero,t,combat)
+        local dodge=ui.ai_dodge:Get() and ui.native_dodge:Get()
+        if not (combat or dodge) or run.in_airlock or run.minigame then
+            if alive then E.cancel() end
+            return
+        end
+        local fresh=not alive or hero~=actor or room~=run.encounter or stage~=run.stage_start_at
+            or (last_tick and t<last_tick)
+        if fresh then
+            E.cancel()
+            E.begin(hero)
+        end
+        if E.combat~=combat then
+            first,count,damage,interrupted=1,0,0,0
+            E.combat,scene.t,scene.clean,E.last_order=combat,nil,nil,nil
+        end
+        if run.dodge_ai~=dodge then
+            run.contact=nil
+            if scope.shared.dc_feedback==E then scope.shared.dc_feedback=nil end
+            for i=1,6 do pending[i].id,pending[i].hero=nil,nil end
+            run.dodge_ai=dodge
+        end
+        last_tick=t
+        E.sample(hero,t,combat and scope.hp_frac(hero) or 1)
+    end
+    function E.direct(action,t,hp,pos,dest,blocked,n)
+        if not alive or not run.utility or run.redirect_move or run.backstage_since then return end
+        if E.last_order and t>=E.last_order and t-E.last_order<0.125 then return end
+        if recent(t) then blocked,n=scene.blocked,scene.n end
+        E.observe(action,E.context(hp,blocked or 0,n),t,hp,pos,dest and dest.x-pos.x,dest and dest.y-pos.y)
+    end
+
+
     function E.context(hp,blocked,n)
         -- 2 health bands x 2 escape-space bands x 3 crowd sizes.
         return (hp<0.56 and 24 or 0)+(blocked>=6 and 12 or 0)+(n<=2 and 0 or n<=5 and 4 or 8)
     end
     function E.observe(action,base,t,hp,pos,dx,dy)
         if not alive or not base or run.in_airlock or run.minigame then return end
+        if E.last_order==t and count>0 and history[(first+count-2)%16+1].action==ids[action] then return end
+        E.last_order=t
         if count==16 then first=first%16+1; count=15 end
         local r=history[(first+count-1)%16+1]
         r.t,r.hp,r.damage,r.control=t,hp,damage,interrupted
@@ -57107,10 +57409,23 @@ return function(scope)
             end
             first=first%16+1;count=count-1
         end
-        if (dirty or save_pending or contact.dirty) and (not last_ui or t-last_ui>=4) then present(); last_ui=t end
+        if (queued or dirty or save_pending or contact.dirty) and (not last_ui or t-last_ui>=4) then present(); last_ui=t end
+    end
+    -- The match can finish before the regular dead-hero branch runs.
+    function E.finish()
+        if alive and actor and last_tick and room==run.encounter and stage==run.stage_start_at then
+            local ok,dead,t=pcall(function()
+                return Heroes.GetLocal()==actor and Entity.IsEntity(actor) and not Entity.IsAlive(actor),scope.now()
+            end)
+            if ok and dead and t and t>=last_tick and t-last_tick<=1.5 then E.death(t) end
+        end
+        E.cancel()
     end
     function E.death(t)
-        if not alive or run.in_airlock or run.minigame then E.cancel(); return end
+        if not alive or run.in_airlock or run.minigame or room~=run.encounter or stage~=run.stage_start_at
+            or (last_tick and t<last_tick) then E.cancel(); return end
+        loss(t)
+        if not run.utility then E.cancel(); E.save(); present(); return end
         E.deaths=min(999999999,E.deaths+1)
         E.last,E.last_hp,E.last_zone=0,0,0
         -- Credit recent decisions more, once per context/action, never blame manual control.
@@ -57153,7 +57468,6 @@ return function(scope)
     local min,max,sqrt,clock=math.min,math.max,math.sqrt,os.clock
     function A.reset()
         if run.flee_lock and run.flee_lock.utility then run.flee_lock=nil end
-        E.cancel()
         A.at,A.last,A.room,A.hero,A.intent,A.until_t=nil,nil,nil,nil,nil,nil
         A.dx,A.dy,A.hold,A.cool,A.urgent,A.bad=nil,nil,nil,nil,nil,0
         A.prev_hp,A.prev_at,A.frame=nil,nil,nil
@@ -57167,10 +57481,8 @@ return function(scope)
         if hero~=A.hero or run.encounter~=A.room or (A.last and (t<A.last or t-A.last>0.8)) then
             A.reset()
             A.hero,A.room=hero,run.encounter
-            E.begin(hero)
         end
-        if A.was_safe and not run.in_airlock and not run.minigame then E.begin(hero) end
-        A.was_safe=run.in_airlock or run.minigame
+
         if t==A.last then return end
         local dt=t-(A.last or t)
         if dt>0.038 then A.bad=A.bad+1 elseif dt>0 then A.bad=max(0,A.bad-1) end
@@ -57314,6 +57626,7 @@ return function(scope)
         local can_hit=not unsafe_stay and ready and target and not boxed and target.visible~=false and not target.decoy
         local base=simulate(n,0,0,0,0,can_hit,point,light)
         local weight=(ranged and 1.18 or 0.78)+(1-hp)*1.25+(hurt and 0.5 or 0)
+        if n>=4 and blocked>=3 then weight=weight*(1+0.035*E.risk()) end
         local offset=E.context(hp,blocked,n)
         A.context=offset
         local bias=E.bias
@@ -57477,8 +57790,9 @@ end
 do
     local selected, active, stopped, sampled, prev_hp, hold_until
     local function choice()
+        if ui.ai_fight:Get() then return 4 end
         local value = ui.fight_style:Get()
-        if value == 0 or value == 2 or value == 3 or value == 4 then return value end
+        if value == 0 or value == 2 or value == 3 then return value end
         return 1
     end
     local function clear()
@@ -57490,6 +57804,7 @@ do
     end
     function spot.pause_style(reason)
         if stopped == reason then return end
+        if reason=="waiting" then scope.experience.finish() else scope.experience.cancel() end
         clear()
         stopped, selected = reason, choice()
         ui.show_style(selected,nil,reason)
@@ -57502,7 +57817,23 @@ do
         run.next_think = 0
         ui.show_style(value,nil,stopped or "pending")
     end
+    local function switched()
+        if not ui.ai_fight:Get() and not ui.ai_dodge:Get() then
+            scope.experience.cancel()
+            scope.experience.save()
+        end
+        ui.learning_visible()
+    end
     ui.fight_style:SetCallback(changed)
+    ui.ai_fight:SetCallback(function()
+        ui.fight_style:Visible(not ui.ai_fight:Get())
+        changed()
+        switched()
+    end)
+    ui.ai_dodge:SetCallback(function()
+        run.next_think=0
+        switched()
+    end)
     spot.pause_style(ui.enable:Get() and "waiting" or "off")
 
     local function supported(hero)
@@ -57538,7 +57869,11 @@ do
     end
 
     function spot.update_style(hero,t,combat)
-        if not combat then spot.pause_style("disabled"); return end
+        if not combat then
+            spot.pause_style("disabled")
+            scope.experience.tick(hero,t,false)
+            return
+        end
         local value = choice()
         if value ~= selected or (sampled and (t < sampled or t-sampled > 2)) then
             clear()
@@ -57546,11 +57881,12 @@ do
         end
         stopped = nil
         local mode, reason = value, nil
+        if value~=4 then scope.experience.tick(hero,t,false) end
         if value==4 then
             run.style_auto=true
             run.utility=scope.utility
             run.utility.tick(hero,t)
-            scope.experience.sample(hero,t,scope.hp_frac(hero))
+            scope.experience.tick(hero,t,true)
             sampled=t
             if active~=4 then run.next_think=0 end
             active=4
@@ -58009,18 +58345,22 @@ do
 do
     local modes = PAGES.is_ru and {"Аккуратный","Сбалансированный","Жадина","Адаптивный","Адаптивный ИИ"}
         or {"Careful","Balanced","Greedy","Adaptive","Adaptive AI"}
-    local existing = tasks:Find("Combat Style")
-    ui.fight_style = existing or tasks:Combo("Combat Style", modes, 1)
-    local listed,choices = pcall(function() return ui.fight_style:List() end)
-    if existing and ui.fight_style.Update and (not listed or type(choices)~="table" or #choices<#modes) then
-        local keep=ui.fight_style:Get()
-        local ok=pcall(ui.fight_style.Update,ui.fight_style,modes)
-        if ok and type(keep)=="number" and keep>=0 and keep<#modes and ui.fight_style:Get()~=keep then
-            pcall(ui.fight_style.Set,ui.fight_style,keep)
-        end
-    end
+    local legacy=tasks:Find("Combat Style") or tasks:Combo("Combat Style",modes,1)
+    local prior=legacy:Get()
+    legacy:Visible(false)
+    ui.ai_fight=switch(tasks,"Adaptive Combat AI",prior==4,"\u{f71d}",
+        PAGES.is_ru and "Адаптивный бой" or "Adaptive combat",
+        PAGES.is_ru and "Самостоятельно оценивает атаки, отход и риск окружения. Учится на уроне и исходах решений. При отключении возвращается выбранный стиль боя."
+        or "Learns attack timing and escape choices from damage and outcomes. Turn off to use the selected base style.")
+    ui.ai_dodge=switch(tasks,"Adaptive Dodge AI",prior==4,"\u{f3ed}",
+        PAGES.is_ru and "Адаптивный доджер V4" or "Adaptive dodger V4",
+        PAGES.is_ru and "Для автоигры включите «Встроенное уклонение v4». Учится раньше отходить от способностей. Для обучения на обычных ударах включите «Способности героя». При отключении остаётся обычный V4."
+        or "Requires Native Dodger V4. Learns spell margins and melee timing during autoplay. Turn off to keep standard V4.")
+    local base={modes[1],modes[2],modes[3],PAGES.is_ru and "Автовыбор стиля" or "Auto-select style"}
+    ui.fight_style=tasks:Find("Base Combat Style") or tasks:Combo("Base Combat Style",base,
+        type(prior)=="number" and prior>=0 and prior<4 and prior or 1)
     ui.fight_style:ForceLocalization(PAGES.is_ru and "Стиль боя" or "Combat Style")
-    ui.fight_style:Visible(true)
+    ui.fight_style:Visible(not ui.ai_fight:Get())
     local ru = PAGES.is_ru
     local tips = ru and {
         "Раньше отходит от толпы и бережёт дорогие заклинания. Сразу идёт к выходу, без добивания.",
@@ -58063,7 +58403,7 @@ do
         recovery="Recovering", pending="Selection saved"
     }
     local all = {}
-    for i,name in ipairs(modes) do all[i] = name.." — "..tips[i] end
+    for i,name in ipairs(base) do all[i] = name.." — "..tips[i] end
     ui.fight_style:ToolTip(table.concat(all,"\n\n"))
     local detail = tasks:Find("Combat style description") or tasks:Label("Combat style description")
     local state = tasks:Find("Combat style status") or tasks:Label("Combat style status")
@@ -58088,11 +58428,17 @@ do
     ui.atlas_status(nil)
     atlas:Visible(false)
     local exp=tasks:Find("Combat style experience") or tasks:Label("Combat style experience")
-    exp:Visible(false)
+    exp:ForceLocalization(ru and "Опыт · ожидание героя" or "Experience · awaiting hero")
+    function ui.learning_visible()
+        exp:Visible(ui.ai_fight:Get() or ui.ai_dodge:Get())
+    end
+    ui.learning_visible()
     local labels=ru and {"атака","смена позиции","отход","прорыв"} or {"attack","kite","retreat","breakout"}
-    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps,contact)
+    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps,contact,report)
         local flag=not persistent and (ru and " · в памяти" or " · session") or pending and " *" or ""
-        exp:ForceLocalization(string.format(ru and "Опыт · %d   Смерти · %d%s" or "Samples · %d   Deaths · %d%s",n,deaths,flag))
+        local label=string.format(ru and "Бой · %d   V4 · %d%s" or "Combat · %d   V4 · %d%s",n,(trained or 0)+(contact and contact.hits or 0),flag)
+        exp:ForceLocalization(label)
+        if report and report.last_death and report.last_death.combat==false then last=0 end
         local name=labels[last] or (ru and "нет данных" or "unknown")
         if last and last>0 and zone and zone>0 then
             local group=(zone-1)%3
@@ -58103,8 +58449,8 @@ do
         end
         local note=""
         if trained and trained>0 and steps then
-            note=string.format(ru and "\nV4 учёл попаданий после шага — %d. Запас для снарядов, лучей, кругов и зон — %d / %d / %d / %d."
-                or "\nV4 matched hits after movement: %d. Margins for projectiles, beams, circles and zones: %d / %d / %d / %d.",
+            note=string.format(ru and "\nV4 учёл попаданий при уклонении — %d. Запас для снарядов, лучей, кругов и зон — %d / %d / %d / %d."
+                or "\nV4 matched hits while dodging: %d. Margins for projectiles, beams, circles and zones: %d / %d / %d / %d.",
                 trained,12*steps[1],12*steps[2],12*steps[3],12*steps[4])
         end
         if contact then
@@ -58113,6 +58459,34 @@ do
                 contact.hits,25*contact.level[1],25*contact.level[2])
             if not contact.valid then note=note..(ru and " Только этот сеанс." or " Session only.") end
         end
+        if report then
+            note=note..string.format(ru and "\nРешений боя %d. Попаданий с обучением V4 — %d. Смертей в боевом ИИ — %d.\nС момента разделения режимов учтено ударов %d, смертей %d. Осторожность в толпе %d/6."
+                or "\nCombat samples %d. V4 matched hits %d. Combat AI deaths %d.\nSince the split: damage events %d, deaths %d. Crowd caution %d/6.",
+                n,(trained or 0)+(contact and contact.hits or 0),deaths,report.hits,report.deaths,report.caution)
+            local d=report.last_death
+            if d then
+                local cause=d.ability and d.ability~="unknown" and d.ability or d.source or "unknown"
+                note=note..string.format(ru and "\nПоследняя смерть · %s (%d, %d), %s. Основной урон за 4 с — %s (%d из %d)."
+                    or "\nLast death · %s (%d, %d), %s. Main damage in 4 s — %s (%d of %d).",
+                    d.room or "?",d.x or 0,d.y or 0,d.task or "?",cause,d.main_damage or 0,d.damage or 0)
+                if d.trap then
+                    note=note..(ru and " При преследовании ИИ снижает приоритет пути к этому месту." or " Routes toward this spot are less attractive during pursuit.")
+                elseif d.crowd then
+                    note=note..(ru and " Учтён риск окружения." or " Crowd risk factored in.")
+                end
+            end
+            local k=report.last_spell
+            local hits=k and report.spells[k]
+            if hits then
+                note=note..string.format(ru and "\nV4 · %s, %s. Запас времени +%d мс, дополнительная дистанция +%d."
+                    or "\nV4 · %s, %s. Extra time +%d ms, extra distance +%d.",
+                    k,report.ignored and (ru and "опасность недооценена" or "risk underestimated") or report.waited and (ru and "во время ожидания" or "while waiting") or (ru and "после шага" or "after moving"),
+                    hits*30,math.max(0,hits-1)*6)
+            end
+        end
+        if ui.ai_dodge:Get() and ui.native_dodge and not ui.native_dodge:Get() then
+            note=note..(ru and "\nОбучение уклонению приостановлено. Встроенное уклонение v4 выключено." or "\nLearning paused. Native V4 is off.")
+        end
         exp:ToolTip((ru and ("Опыт героя хранится в assets/data/ai_db.json. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
             or ("Hero experience is stored in assets/data/ai_db.json. Last action before death — "..name..". * Pending save at a break, death or match end."))..note)
     end
@@ -58120,7 +58494,7 @@ do
         if selected == choice and current == active and why == reason and shown_action == action then return end
         if selected ~= choice then
             detail:ForceLocalization(hints[choice+1])
-            exp:Visible(choice==4)
+            ui.learning_visible()
             atlas:Visible(choice==4)
             detail:ToolTip(tips[choice+1])
         end
