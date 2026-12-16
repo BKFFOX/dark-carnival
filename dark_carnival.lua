@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.62"
+local DC_VERSION = "3.8.63"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -4744,6 +4744,14 @@ local function build_candidates(hx, hy, hull, q, ctx, spot_sz, t, tether_anchor,
 			add(hx-px*near_s*(d_far+45),hy-py*near_s*(d_far+45),590)
 		end
 
+        if (q.buffer or 0)>0 then
+            local extra=q.buffer
+            local rn=d_near+extra/0.92
+            add(hx+(px*near_s*0.92+ux*0.38)*rn,hy+(py*near_s*0.92+uy*0.38)*rn,200)
+            add(hx+(px*near_s*0.92-ux*0.38)*rn,hy+(py*near_s*0.92-uy*0.38)*rn,200)
+            add(hx+px*near_s*(d_near+extra),hy+py*near_s*(d_near+extra),320)
+            add(hx-px*near_s*(d_far+extra),hy-py*near_s*(d_far+extra),180)
+        end
 		-- Near-side perpendicular & diagonals (fastest escape!)
 		for _, extra in ipairs({0, 95, 195}) do
 			local rn = d_near + extra
@@ -4868,6 +4876,10 @@ local function build_candidates(hx, hy, hull, q, ctx, spot_sz, t, tether_anchor,
 		local r_exit = (pri.sh == "wheel_proj") and 250 or ((pri.r or 240) + hull + 38)
 		local dx, dy = hx - pri.x, hy - pri.y
 		local dl = math.sqrt(dx * dx + dy * dy)
+        if (q.buffer or 0)>0 and dl>1 then
+            local r=(r_exit+q.buffer)/dl
+            add(pri.x+dx*r,pri.y+dy*r,310)
+        end
         if pri.r and (pri.nether_pre or pri.whip) and ctx and ctx.is_boss and ctx.target_x and ctx.target_y
             and ctx.attack_range and not (ctx.kiting or ctx.exit_x or ctx.rush_door or spot_sz or q.outside_safe
             or q.spread or tether_anchor or (lanes and #lanes>0)) then
@@ -5436,6 +5448,7 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	    end
 	end
 	if crowded and ctx then ctx.under_pressure=true end
+    q.buffer=ctx and ctx.feedback and ctx.feedback.buffer(q.primary) or 0
 	local cands = build_candidates(hx, hy, def.hull, q, ctx, spot_sz, t, tether_anchor, flying_w, ms)
 	local tx, ty = ctx and ctx.target_x, ctx and ctx.target_y
 	local is_boss = (ctx and ctx.is_boss) == true
@@ -5536,6 +5549,16 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 			local rank = strictly_safe and 3 or (seg.outside_safe and 0 or (seg.end_danger > 0 and 1 or 2))
 			local reach_w = radial and 750 or (spot_sz and q.danger <= 0) and 150 or (is_tether_break and 320 or ((is_wheel or has_wheels) and 520 or (multi_whip and 950 or 1850)))
 			local sc = bonus - t_reach*reach_w - seg.exposure*2000
+            if strictly_safe and q.buffer>0 and q.primary and q.primary.x then
+                local h=q.primary
+                local gap
+                if h.sh=="capsule" and h.ux and h.uy then
+                    gap=math.abs((cx-h.x)*h.uy-(cy-h.y)*h.ux)-HAZ.line_radius(h,(cx-h.x)*h.ux+(cy-h.y)*h.uy)-def.hull-18
+                elseif h.r then
+                    gap=math.sqrt((cx-h.x)^2+(cy-h.y)^2)-h.r-def.hull
+                end
+                if gap then sc=sc-math.min(q.buffer,math.max(0,38+q.buffer-gap))*10 end
+            end
 			if seg.cleave_gap then
 					-- Prefer a real margin at impact. When boxed in, maximize
 					-- progress across the edge instead of reversing for a shorter point.
@@ -5719,8 +5742,8 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 				end
 			end
 
-			-- Blacklist ALL recently stalled sectors (±55 deg, up to 4 directions) AND demote rank so a stalled
-			-- target NEVER gets re-selected over an open flank just because it had rank == 3!
+			-- Blacklist ALL recently stalled sectors (±55 deg, up to 4 directions) and reduce preference so a stalled
+			-- target loses to a clear flank while remaining preferable to a collision.
 			if #stall_dirs > 0 and dist > 20 then
 				for si = 1, #stall_dirs do
 					local sd = stall_dirs[si]
@@ -5728,7 +5751,7 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 						local dot_s = (dx * sd.ux + dy * sd.uy) / dist
 						if dot_s > 0.55 then
 							sc = sc - 4200
-							if rank > 1.5 and not (urgent and rank>=2.8) then rank = 1.5 end
+							if rank > 1.5 and not (urgent and rank>=2.8) then rank = strictly_safe and 2.85 or 1.5 end
 							break
 						end
 					end
@@ -6247,7 +6270,7 @@ local function issue_dodge_move(hero, pt, hx, hy, why, hold, def, filter_fn, for
 			local retry=not running and not hold and D.commit and D.commit.sent
 				and not D.commit.retried and t>=D.commit.stall_t+0.14
 				and (pt.x-hx)^2+(pt.y-hy)^2>32^2
-			if dt < (running and 0.75 or 0.30) and not retry then return true end
+			if (hold or not D.commit or D.commit.sent) and dt < (running and 0.75 or 0.30) and not retry then return true end
 		elseif dt < 0.095 then
 			-- A fresh safe solution may supersede a now-dangerous order, even during
 			-- the short dedup window. Recheck the last SENT route, not the new plan.
@@ -6271,9 +6294,16 @@ local function issue_dodge_move(hero, pt, hx, hy, why, hold, def, filter_fn, for
 		return false
 	end
 	if not hold and D.commit then
+        if not D.commit.sent and t>D.commit.set_t then
+            D.commit.stall_t=D.commit.stall_t+(t-D.commit.set_t)
+            D.commit.set_t=t
+        end
 		if D.commit.sent then D.commit.retried=true end
 		D.commit.sent=true
 	end
+    if not hold and ctx and ctx.feedback and forecast and forecast.primary and pt.safe then
+        ctx.feedback.sent(forecast.primary,def.gt,hero)
+    end
 	D.issued_step = true
 	last_hold = hold == true
 	last_move_t = t
@@ -6801,11 +6831,11 @@ function D.tick(hero, ctx)
                 look_d=math.min(look_d,math.sqrt(mx*mx+my*my))
             end
 			local route = HAZ.eval_segment(hx,hy,hx+fx*look_d,hy+fy*look_d,def.gt,def.ms,function(h,tti)
-                    return (h.sh ~= "zone" or h.t >= TIER_LETHAL or h.cc or h.burn)
+                    return (h.sh ~= "zone" or h.t >= TIER_LETHAL or h.cc or h.burn or HAZ.early_skillshot(h))
                         and filter_fn(h,tti)
                 end,0,WHEEL_ORDER)
 			local hit = route.first_hit
-			local is_soft_zone = hit and hit.sh == "zone" and hit.t < TIER_LETHAL and not hit.cc and not hit.burn
+			local is_soft_zone = hit and hit.sh == "zone" and hit.t < TIER_LETHAL and not hit.cc and not hit.burn and not HAZ.early_skillshot(hit)
 			local tti_lim = HAZ.early_skillshot(hit) and 1.02 or (hit and (hit.nether_pre or hit.wheel or HAZ.escape.urgent(hit) or hit.pie_size or hit.whoopie or hit.ranged_shot)) and 0.85 or ((hit and hit.layer == "lin" and hit.t >= TIER_LETHAL) and 0.75 or 0.45)
 			-- `hit` ALREADY passed `filter_fn` (`should_dodge == true`): intercept any dodged linear projectile (incl. Diff 5 / barrage Bubble Cannon!)
 			if hit and not is_soft_zone and route.min_tti <= tti_lim
@@ -7135,7 +7165,7 @@ function D.tick(hero, ctx)
         elseif D.commit and can_walk then
 			local cdx, cdy = D.commit.x - hx, D.commit.y - hy
 			local cd = math.sqrt(cdx * cdx + cdy * cdy)
-			if cd >= 12 and cd <= ((q.escape and q.escape.gaoler) and 1240 or 720) and not q.spread then
+			if cd >= 12 and cd <= (((q.escape and q.escape.gaoler) or (q.primary and q.primary.pugna_warning and D.commit.radial==q.primary)) and 1240 or 720) and not q.spread then
 				local ok_d, clear = check_walkable(hx, hy, D.commit.x, D.commit.y, hz_z)
 				local _, c_blockers = collect_enemies(hero, hpos,false,def.gt,true)
 				if ok_d and clear and not segment_bodyblocked(hx,hy,D.commit.x,D.commit.y,def.hull,c_blockers) then
@@ -7351,7 +7381,7 @@ function D.tick(hero, ctx)
 			-- A changing destination isn't progress. Preserve the original turn allowance
 			-- across replans until the hero actually moves.
 			local prev = D.commit
-			local stationary = prev and prev.sent and prev.start_x and (hx-prev.start_x)^2 + (hy-prev.start_y)^2 < 4^2
+			local stationary = prev and prev.sent and prev.start_x and (prev.x-best_pt.x)^2+(prev.y-best_pt.y)^2<18^2 and (hx-prev.start_x)^2 + (hy-prev.start_y)^2 < 4^2
 			D.commit = {
 				sent = stationary and prev.sent, retried = stationary and prev.retried,
 				start_x = stationary and prev.start_x or hx, start_y = stationary and prev.start_y or hy,
@@ -9419,6 +9449,10 @@ local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, nam
 	-- have the rectangular Tidal Wave hitbox. Use their observed heading.
 	local source=safe_uname(data.source) or ""
 	local length=linear_range(data.distance) or linear_range(data.max_dist)
+    if not rule and source=="npc_dota_dark_carnival_morphling_venomancer_plague_ward"
+        and math.abs(spd-1200)<=75 and (not length or math.abs(length-800)<=100) then
+        rule=match_rule(LINEAR_RULES,"venomous_gale")
+    end
 	if (not rule or rule.pat=="waveform") and math.abs(spd-400)<=16
 		and (source:find("morphling_automaton",1,true) or (not data.source and length and math.abs(length-2000)<50
 			and tostring(shared.boss_active_name or ""):find("morphling",1,true))) then
@@ -9570,7 +9604,7 @@ local function sync_linear_projectiles(t)
 			local name = extension(pr, "fullName") or extension(pr, "name")
 				if cur and pr.source and is_ally_npc(pr.source) then
 					active[id],ignored_linear[id]=nil,t
-				elseif not cur or (not cur.classified and name and name~=cur.poll_name) then
+				elseif not cur or (not cur.classified and ((name and name~=cur.poll_name) or (pr.source and not cur.source_idx and Entity.IsEntity(pr.source)))) then
 					register_linear(id,pr,p,start or (cur and {x=ox,y=oy}) or p,t,vx,vy,spd,traveled,tostring(name or "lin_proj"),cur)
 					cur = active[id]
 					if cur then cur.polled,cur.poll_name,cur.no_start = true,name,not start end
@@ -9935,7 +9969,7 @@ end
 function H.on_particle_create(data)
 	if not (data and data.index) then return end
 	if shared.in_airlock then return end
-	local fn = data.fullName or data.name
+	local fn = (data.fullName~="" and data.fullName) or data.name
 	if not fn or fn == "" then return end
 	local low = fn:lower()
 	if low:find("ringmaster_whip_twirl",1,true) and in_cogliacci() then
@@ -9999,7 +10033,7 @@ function H.on_particle_create(data)
 		end
 	end
 	local is_cog_marker = (rule.pat == "calldown_marker" and in_cogliacci() ~= nil)
-	if shell or calling or marker then
+	if shell or calling or marker or rule.pat=="sniper_shrapnel" then
 		-- An effect may be owned by Morphling while its CP0 is far from him.
 		-- Only a thinker or a moving revenant can supply its position.
 		local owner=safe_uname(ent) or ""
@@ -10051,7 +10085,7 @@ function H.on_particle_create(data)
 		linger = rule.linger,
 		label = short_label(fn),
 	}
-	if calling or shell then
+	if calling or shell or rule.pat=="sniper_shrapnel" then
 		local a=active[id]
 		a.ground_effect=true
 		a.revenant=calling and not center
@@ -10382,6 +10416,7 @@ function H.on_particle_update_ent(data)
 			if ok and p then update_landing(hz, tonumber(data.controlPoint) or 0, p) end
 			return
 		end
+        if hz.ability_name==MORPH.."sniper_shrapnel" and (tonumber(data.controlPoint) or 0)~=0 then return end
 		if is_ally_npc(data.entity) then
 			active[hz.id] = nil
 			return
@@ -12805,20 +12840,30 @@ end
 function H.shadow_tick(hero)
 	if not (hero and Entity.IsEntity(hero) and Entity.IsAlive(hero)) then return end
 	local t = gt_now()
-	if t < shadow.next_hist_t then return end
+	if t < shadow.next_hist_t then
+        if shadow.next_hist_t-t<0.10 then return end
+        shadow.hist,shadow.probes,shadow.spare={},{},nil
+    end
 	shadow.next_hist_t = t + 0.05
+    if #active_list==0 and #safe_zones==0 then return end
 	local ok,p = pcall(Entity.GetAbsOrigin,hero)
 	if not (ok and p) then return end
-	local sample,probes = {t=t},{}
+    local samples=shadow.hist
+    local sample=#samples>=12 and table.remove(samples,1) or {}
+    local probes=shadow.spare or {}
+    for key in pairs(probes) do probes[key]=nil end
+    sample.t=t
+    local used=0
 	-- Casts and auras may be rebuilt every scan. Keep the warning clock
 	-- across refreshed records, but never across a gap, source or spell change.
 	local function probe(id,key,source,impact)
 		if not key or key=="" then return end
 		local old=shadow.probes[id]
 		local same=old and old.name==key and old.source==source and t-old.at<=0.15
-		local e={name=key,source=source,at=t,first=same and old.first or t,impact=impact}
-		probes[id]=e
-		sample[#sample+1]=e
+        used=used+1
+        local e=sample[used] or {}
+        e.id,e.name,e.source,e.at,e.first,e.impact=id,key,source,t,same and old.first or t,impact
+        probes[id],sample[used]=e,e
 	end
 	for i=1,#active_list do
 		local h = active_list[i]
@@ -12828,32 +12873,37 @@ function H.shadow_tick(hero)
 	if #safe_zones>0 and not in_light(p.x,p.y,0) then
 		probe("spotlight","dark_carnival_cogliacci_spotlight",nil,t)
 	end
-	shadow.probes=probes
-	shadow.hist[#shadow.hist+1] = sample
-	if #shadow.hist>12 then table.remove(shadow.hist,1) end
+    for i=used+1,#sample do sample[i]=nil end
+    shadow.spare,shadow.probes=shadow.probes,probes
+    samples[#samples+1]=sample
 end
 
 local function match_hit(name, source, t)
 	local first, fallback, candidate, ambiguous
+    local direct,possible,multiple,unclear
 	for i=#shadow.hist,1,-1 do
 		local sample = shadow.hist[i]
 		if t-sample.t>0.45 then break end
 		for j=1,#sample do
 			local e = sample[j]
-			if e.name==name and e.impact<=t+0.25 then
+			if e.at<=t and e.name==name and e.impact<=t+0.25 then
 				if source and e.source==source then
+                    if direct and direct.id~=e.id then multiple=true end
+                    direct=direct or e
 					first = math.min(first or t, e.first)
 				elseif not source or not e.source then
 					if candidate and e.source and candidate~=e.source then ambiguous=true end
 					candidate = candidate or e.source
+                    if possible and possible.id~=e.id then unclear=true end
+                    possible=possible or e
 					fallback = math.min(fallback or t,e.first)
 				end
 			end
 		end
 	end
-	if first then return first end
+	if first then return first,false,not multiple and direct end
 	if ambiguous then return nil,true end
-	return fallback
+	return fallback,false,not unclear and possible
 end
 
 function H.on_entity_hurt(data)
@@ -12887,7 +12937,7 @@ function H.on_entity_hurt(data)
 
 	local t = gt_now()
 	local src_idx = data.source and Entity.IsEntity(data.source) and Entity.GetIndex(data.source) or nil
-	local first,ambiguous = match_hit(ab_n,src_idx,t)
+	local first,ambiguous,record = match_hit(ab_n,src_idx,t)
 	local stats=shared.boss_hazards
 	if stats then
 		local field=ambiguous and "ambiguous" or (first and "detected" or "missed")
@@ -12899,6 +12949,9 @@ function H.on_entity_hurt(data)
 		return
 	end
 	local seen = first~=nil
+    if record and shared.dc_feedback then
+        shared.dc_feedback.impact(record,t,hero_ref,src_idx)
+    end
 	if seen then
 		-- Diagnostic threshold only. A matching hit with <100 ms warning
 		-- is still detected but rarely leaves enough time to change course.
@@ -37614,6 +37667,7 @@ local function selfplay_on_update_body()
 			local dctx = run._dctx
 			if not dctx then dctx = {}; run._dctx = dctx end
 			-- Only stage bosses use the boss scoring profile.
+        dctx.feedback=run.utility and scope.experience or nil
 			dctx.is_boss = (spot.boss ~= nil and Entity.IsEntity(spot.boss) and Entity.IsAlive(spot.boss) and spot.is_stage_boss(spot.boss))
 			dctx.items = ui.items:Get()
 			dctx.exit_shot = run._is_hoodwink and fight.hw_evade or nil
@@ -55337,17 +55391,91 @@ return function(scope)
     for i=1,48 do E.bias[i]=0 end
     local first,count,damage,interrupted=1,0,0,0
     local hero_id,dirty,readable,last_ui,alive
+    -- The four families only influence tie-breaking between viable routes.
+    -- Keep feedback separate from the existing per-hero combat model.
+    local clearance={0,0,0,0}
+    local pending={}
+    local trained,read_ok,save_pending,slot=0,false,false,0
+    for i=1,6 do pending[i]={} end
+    local function family(h)
+        if not h or not h.ability_name or h.wheel or h.precaution then return end
+        if h.sh=="capsule" then
+            if h.ew or h.hook or h.depth or h.flame then return end
+            return h.static_beam and 2 or 1
+        end
+        if h.sh=="circle" then return 3 end
+        if h.sh=="zone" then return 4 end
+    end
+    local function restore_steps(key)
+        trained,read_ok,save_pending=0,false,false
+        for i=1,4 do clearance[i]=0 end
+        if not (key and scope.persistent) then return end
+        local ok,txt=pcall(cfg.ReadString,"dc_dodge_v1",key,"")
+        if not ok or type(txt)~="string" or #txt>42 then return end
+        if txt=="" then read_ok=true;return end
+        local n,a,b,c,d=txt:match("^1,(%d+),([0-4]),([0-4]),([0-4]),([0-4])$")
+        if not n or tonumber(n)>999999999 then return end
+        trained,read_ok=tonumber(n),true
+        clearance[1],clearance[2],clearance[3],clearance[4]=tonumber(a),tonumber(b),tonumber(c),tonumber(d)
+    end
+    local function save_steps()
+        if not (hero_id and save_pending and read_ok and scope.persistent) then return end
+        local txt="1,"..trained..","..table.concat(clearance,",")
+        local ok,v=pcall(cfg.WriteString,"dc_dodge_v1",hero_id,txt)
+        if ok and v~=false then
+            local good,val=pcall(cfg.ReadString,"dc_dodge_v1",hero_id,"")
+            if good and val==txt then save_pending=false end
+        end
+    end
+    function E.buffer(h)
+        if trained==0 or not alive or run.utility~=scope.utility then return 0 end
+        local k=family(h)
+        return k and clearance[k]*12 or 0
+    end
+    function E.sent(h,t,hero)
+        if not alive or not run.utility or run.in_airlock or run.minigame then return end
+        local k=family(h)
+        if not k or not h.id then return end
+        for i=1,6 do
+            local p=pending[i]
+            if p.id==h.id and p.name==h.ability_name and p.hero==hero and t>=p.at and t-p.at<2.5 then return end
+        end
+        slot=slot%6+1
+        local p=pending[slot]
+        p.at,p.id,p.name,p.kind,p.hero,p.source,p.used=t,h.id,h.ability_name,k,hero,h.source_idx,false
+        scope.shared.dc_feedback=E
+    end
+    function E.impact(rec,t,hero,source)
+        if not alive or not run.utility or run.in_airlock or run.minigame then return end
+        for i=1,6 do
+            local p=pending[i]
+            if not p.used and p.hero==hero and p.id==rec.id and p.name==rec.name
+                and t>=p.at and t-p.at<=2.5 and rec.at>=p.at-0.09 and rec.first<=p.at+0.12
+                and not (source and p.source and source~=p.source) then
+                p.used=true
+                if t-p.at<0.16 or t-rec.at>0.20 or math.abs(rec.impact-t)>0.20 then return end
+                local k=p.kind
+                clearance[k]=min(4,clearance[k]+1)
+                trained=min(999999999,trained+1)
+                save_pending=true
+                return
+            end
+        end
+    end
     local function present()
         if ui.show_experience then
-            ui.show_experience(E.episodes,E.deaths,E.last,readable and scope.persistent,dirty,E.last_hp,E.last_zone)
+            ui.show_experience(E.episodes,E.deaths,E.last,readable and scope.persistent,dirty or (save_pending and read_ok),E.last_hp,E.last_zone,trained,clearance)
         end
     end
     function E.cancel()
+        if scope.shared.dc_feedback==E then scope.shared.dc_feedback=nil end
+        for i=1,6 do pending[i].id,pending[i].hero=nil,nil end
         first,count,damage,interrupted,alive=1,0,0,0,false
         E.next_sample=nil
     end
     -- Fixed, versioned numeric format. Config is the same storage as run history.
     function E.save()
+        save_steps()
         if not (hero_id and dirty and readable and scope.persistent) then return end
         local parts={"1",E.episodes,E.deaths,E.last or 0,E.last_hp or 0,E.last_zone or 0}
         for i=1,48 do parts[i+6]=floor(E.bias[i]*1000+0.5) end
@@ -55385,6 +55513,7 @@ return function(scope)
             hero_id,dirty,readable=key,false,false
             E.episodes,E.deaths,E.last,E.last_hp,E.last_zone=0,0,0,0,0
             for i=1,48 do E.bias[i]=0 end
+            restore_steps(key)
             if key and scope.persistent then
                 local ok,v=pcall(cfg.ReadString,section,key,"")
                 readable=ok and restore(v or "")
@@ -55443,7 +55572,7 @@ return function(scope)
             end
             first=first%16+1;count=count-1
         end
-        if dirty and (not last_ui or t-last_ui>=4) then present(); last_ui=t end
+        if (dirty or save_pending) and (not last_ui or t-last_ui>=4) then present(); last_ui=t end
     end
     function E.death(t)
         if not alive or run.in_airlock or run.minigame then E.cancel(); return end
@@ -56348,7 +56477,7 @@ do
     local exp=tasks:Find("Combat style experience") or tasks:Label("Combat style experience")
     exp:Visible(false)
     local labels=ru and {"атака","смена позиции","отход","прорыв"} or {"attack","kite","retreat","breakout"}
-    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone)
+    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps)
         local flag=not persistent and (ru and " · в памяти" or " · session") or pending and " *" or ""
         exp:ForceLocalization(string.format(ru and "Опыт · %d   Смерти · %d%s" or "Samples · %d   Deaths · %d%s",n,deaths,flag))
         local name=labels[last] or (ru and "нет данных" or "unknown")
@@ -56359,8 +56488,14 @@ do
             name=name..string.format(ru and " при %d%% здоровья, врагов %s" or " at %d%% HP, enemies %s",hp,crowd)
             if closed then name=name..(ru and ", мало путей отхода" or ", few escape routes") end
         end
-        exp:ToolTip(ru and ("Оценённые решения текущего героя. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
-            or ("Evaluated decisions for this hero. Last action before death — "..name..". * Pending save at a break, death or match end."))
+        local note=""
+        if trained and trained>0 and steps then
+            note=string.format(ru and "\nV4 учёл попаданий после шага — %d. Запас для снарядов, лучей, кругов и зон — %d / %d / %d / %d."
+                or "\nV4 matched hits after movement: %d. Margins for projectiles, beams, circles and zones: %d / %d / %d / %d.",
+                trained,12*steps[1],12*steps[2],12*steps[3],12*steps[4])
+        end
+        exp:ToolTip((ru and ("Оценённые решения текущего героя. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
+            or ("Evaluated decisions for this hero. Last action before death — "..name..". * Pending save at a break, death or match end."))..note)
     end
     function ui.show_style(choice,active,reason,action)
         if selected == choice and current == active and why == reason and shown_action == action then return end
