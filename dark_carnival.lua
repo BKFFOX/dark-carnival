@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.66"
+local DC_VERSION = "3.8.67"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -55809,8 +55809,164 @@ end
 -- @dc-end
 factories["selfplay/experience"] = function()
 return function(scope)
-    local cfg,ui,run=scope.Config,scope.ui,scope.run
+    local ui,run=scope.ui,scope.run
     local min,max,floor=math.min,math.max,math.floor
+    -- One local database. The old Config keys are migration inputs only.
+    local json=scope.use("assets.JSON")
+    local root=(Engine.GetCheatDirectory() or ""):gsub("[\\/]$","")
+    local path=root.."\\assets\\data\\ai_db.json"
+    local db,original,queued,failed
+    local names={dc_utility_v1="combat",dc_contact_v1="melee",dc_dodge_v1="spells"}
+    local function unpack_record(name,s)
+        if type(s)~="string" or #s>420 or s:find("[^0-9,%-]") then return end
+        local v={}
+        for str in (s..","):gmatch("(.-),") do
+            local x=tonumber(str)
+            if not x or math.abs(x)>999999999 then return end
+            v[#v+1]=x
+        end
+        if #v<2 or v[1]~=1 or v[2]<0 then return end
+        if name=="combat" then
+            if #v~=54 or v[3]<0 or v[4]<0 or v[4]>4 or v[5]<0 or v[5]>100 or v[6]<0 or v[6]>12 then return end
+            local b={}
+            for i=7,54 do if math.abs(v[i])>450 then return end; b[i-6]=v[i] end
+            return {decisions=v[2],deaths=v[3],last_action=v[4],last_hp=v[5],last_zone=v[6],bias_milli=b}
+        end
+        if #v~=6 then return end
+        for i=3,6 do if v[i]<0 or v[i]>(name=="melee" and i<5 and 6 or 4) then return end end
+        if name=="melee" then
+            return {hits=v[2],solo_ms=v[3]*25,group_ms=v[4]*25,solo_clean=v[5],group_clean=v[6]}
+        end
+        return {hits=v[2],projectile=v[3]*12,beam=v[4]*12,circle=v[5]*12,zone=v[6]*12}
+    end
+    local function record(name,r)
+        local a
+        if name=="combat" then
+            a={1,r.decisions,r.deaths,r.last_action,r.last_hp,r.last_zone}
+            assert(#r.bias_milli==48)
+            for i=1,48 do a[i+6]=r.bias_milli[i] end
+        elseif name=="melee" then
+            assert(r.solo_ms%25==0 and r.group_ms%25==0)
+            a={1,r.hits,r.solo_ms//25,r.group_ms//25,r.solo_clean,r.group_clean}
+        else
+            a={1,r.hits}
+            for i,k in ipairs({"projectile","beam","circle","zone"}) do
+                assert(r[k]%12==0); a[i+2]=r[k]//12
+            end
+        end
+        for i=1,(name=="combat" and 54 or 6) do assert(type(a[i])=="number") end
+        return table.concat(a,",")
+    end
+    local function decode(s)
+        assert(type(s)=="string" and #s<=524288)
+        local obj=json:decode(s)
+        assert(obj.version==1 and type(obj.heroes)=="table")
+        assert(obj.pending_import==nil or type(obj.pending_import)=="table")
+        for key,h in pairs(obj.heroes) do
+            assert(type(key)=="string" and #key<=64 and key:match("^[a-z0-9_]+$") and type(h)=="table")
+            for name,r in pairs(h) do
+                assert(name=="combat" or name=="melee" or name=="spells")
+                assert(unpack_record(name,record(name,r)))
+            end
+        end
+        return obj
+    end
+    local function read(p)
+        local f,err,code=io.open(p,"rb")
+        if not f then
+            if code==2 or (not code and not err) then return nil end
+            error("AI read failed")
+        end
+        local ok,s=pcall(f.read,f,"a")
+        f:close()
+        assert(ok and type(s)=="string")
+        return s
+    end
+    local function write(p,s)
+        local f=assert(io.open(p,"wb"))
+        local ok,res=pcall(f.write,f,s)
+        local closed=f:close()
+        return ok and res~=false and closed~=false and read(p)==s
+    end
+    local function load_db()
+        if db then return end
+        assert(root~="")
+        original=read(path)
+        if original then db=decode(original)
+        else db={version=1,heroes={}} end
+    end
+    local function commit()
+        local body=json:encode(db)
+        decode(body)
+        assert(read(path)==original)
+        if original==body then return end
+        if original then assert(write(path..".bak",original)) end
+        local tmp=path..".tmp"
+        assert(write(tmp,body) and read(path)==original)
+        if os.rename then pcall(os.rename,tmp,path) end
+        local current=read(path)
+        if current~=body then
+            assert(current==original)
+            local ok,done=pcall(write,path,body)
+            if not ok or not done then
+                if original then pcall(write,path,original) end
+                error("AI write failed")
+            end
+        end
+        original=body
+        if os.remove then pcall(os.remove,tmp) end
+    end
+    local function flush()
+        if not queued then return end
+        local ok=pcall(commit)
+        failed=not ok
+        if ok then queued=false end
+    end
+    local cfg={}
+    function cfg.ReadString(section,key,default)
+        load_db()
+        local h,name=db.heroes[key],names[section]
+        -- Local pre-install snapshots can lag a running match. Reconcile
+        -- all three fields together, once per hero on the first new load.
+        if (not h or (db.pending_import and db.pending_import[key])) and scope.persistent then
+            local imported={}
+            for sec,field in pairs(names) do
+                local text=scope.Config.ReadString(sec,key,"")
+                if text and text~="" then
+                    local r=unpack_record(field,text)
+                    if r then imported[field]=r end
+                end
+            end
+            h=h or {}
+            for field,r in pairs(imported) do
+                local prev=h[field]
+                if not prev or (r.decisions or r.hits)>(prev.decisions or prev.hits)
+                    or (field=="combat" and r.decisions==prev.decisions and r.deaths>prev.deaths)
+                    or (field=="melee" and r.hits==prev.hits) then
+                    h[field]=r; queued=true
+                end
+            end
+            if next(h) then db.heroes[key]=h end
+            if db.pending_import and db.pending_import[key] then
+                db.pending_import[key]=nil
+                if not next(db.pending_import) then db.pending_import=nil end
+                queued=true
+            end
+        end
+        if h and h[name] then return record(name,h[name]) end
+        return default
+    end
+    function cfg.WriteString(section,key,s)
+        load_db()
+        local name=names[section]
+        local r=assert(unpack_record(name,s))
+        local h=db.heroes[key] or {}
+        db.heroes[key]=h
+        h[name],queued=r,true
+        return true
+    end
+
+
     local section="dc_utility_v1"
     local E={bias={},episodes=0,deaths=0}
     scope.experience=E
@@ -55825,7 +55981,7 @@ return function(scope)
     local function load_contact(key)
         contact.hits,contact.valid,contact.dirty=0,false,false
         for i=1,2 do contact.level[i],contact.clean[i]=0,0 end
-        if not (key and scope.persistent) then return end
+        if not (key and root~="") then return end
         local ok,s=pcall(cfg.ReadString,"dc_contact_v1",key,"")
         if not ok or type(s)~="string" or #s>32 then return end
         if s=="" then contact.valid=true; return end
@@ -55836,7 +55992,7 @@ return function(scope)
         contact.clean[1],contact.clean[2]=tonumber(c),tonumber(d)
     end
     local function save_contact()
-        if not (contact.valid and contact.dirty and hero_id and scope.persistent) then return end
+        if not (contact.valid and contact.dirty and hero_id and root~="") then return end
         local s=table.concat({1,contact.hits,contact.level[1],contact.level[2],contact.clean[1],contact.clean[2]},",")
         local ok,res=pcall(cfg.WriteString,"dc_contact_v1",hero_id,s)
         if ok and res~=false then
@@ -55889,7 +56045,7 @@ return function(scope)
     local function restore_steps(key)
         trained,read_ok,save_pending=0,false,false
         for i=1,4 do clearance[i]=0 end
-        if not (key and scope.persistent) then return end
+        if not (key and root~="") then return end
         local ok,txt=pcall(cfg.ReadString,"dc_dodge_v1",key,"")
         if not ok or type(txt)~="string" or #txt>42 then return end
         if txt=="" then read_ok=true;return end
@@ -55899,7 +56055,7 @@ return function(scope)
         clearance[1],clearance[2],clearance[3],clearance[4]=tonumber(a),tonumber(b),tonumber(c),tonumber(d)
     end
     local function save_steps()
-        if not (hero_id and save_pending and read_ok and scope.persistent) then return end
+        if not (hero_id and save_pending and read_ok and root~="") then return end
         local txt="1,"..trained..","..table.concat(clearance,",")
         local ok,v=pcall(cfg.WriteString,"dc_dodge_v1",hero_id,txt)
         if ok and v~=false then
@@ -55944,7 +56100,7 @@ return function(scope)
     end
     local function present()
         if ui.show_experience then
-            ui.show_experience(E.episodes,E.deaths,E.last,readable and scope.persistent,dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact)
+            ui.show_experience(E.episodes,E.deaths,E.last,readable and root~="" and not failed,queued or dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact)
         end
     end
     function E.cancel()
@@ -55954,12 +56110,13 @@ return function(scope)
         first,count,damage,interrupted,alive=1,0,0,0,false
         E.next_sample=nil
     end
-    -- Fixed, versioned numeric format. Config is the same storage as run history.
+    -- Batch all changes at a safe checkpoint.
     function E.save()
-        local changed=contact.dirty or save_pending
+        local changed=queued or contact.dirty or save_pending
         save_contact()
         save_steps()
-        if not (hero_id and dirty and readable and scope.persistent) then
+        if not (hero_id and dirty and readable and root~="") then
+            flush()
             if changed then present() end
             return
         end
@@ -55971,6 +56128,7 @@ return function(scope)
             local good,val=pcall(cfg.ReadString,section,hero_id,"")
             if good and val==text then dirty=false end
         end
+        flush()
         present()
     end
     local function restore(text)
@@ -56001,7 +56159,7 @@ return function(scope)
             for i=1,48 do E.bias[i]=0 end
             restore_steps(key)
             load_contact(key)
-            if key and scope.persistent then
+            if key and root~="" then
                 local ok,v=pcall(cfg.ReadString,section,key,"")
                 readable=ok and restore(v or "")
             end
@@ -57048,8 +57206,8 @@ do
                 contact.hits,25*contact.level[1],25*contact.level[2])
             if not contact.valid then note=note..(ru and " Только этот сеанс." or " Session only.") end
         end
-        exp:ToolTip((ru and ("Оценённые решения текущего героя. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
-            or ("Evaluated decisions for this hero. Last action before death — "..name..". * Pending save at a break, death or match end."))..note)
+        exp:ToolTip((ru and ("Опыт героя хранится в assets/data/ai_db.json. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
+            or ("Hero experience is stored in assets/data/ai_db.json. Last action before death — "..name..". * Pending save at a break, death or match end."))..note)
     end
     function ui.show_style(choice,active,reason,action)
         if selected == choice and current == active and why == reason and shown_action == action then return end
