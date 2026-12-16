@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.73"
+local DC_VERSION = "3.8.74"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -36084,6 +36084,7 @@ function plates.entry_point(r,pos,t)
     if a.lane==0 then
         if math.abs(side)>85 then
             local q=accept(point(math.min(depth,-525),0),true,false)
+            if not q and depth>-780 then q=accept(point(-830,0),true,false) end
             if q then return q end
         else
             local q=accept(point(110,0),false,false)
@@ -36100,6 +36101,21 @@ function plates.entry_point(r,pos,t)
         a.lane=j+1
     end
     a.pause,a.lane=t+0.9,0
+end
+
+function plates.recover_entry(r,pos,t)
+    if r.phase~="approach" or t<(r.resume_at or 0) then return end
+    if not r.align_until then
+        if t-(r.progress or t)<0.72 then return end
+        r.align_until=t+1.85
+        r.align=nil
+    end
+    if t<r.align_until then
+        local q=plates.entry_point(r,pos,t)
+        if q then return q end
+    end
+    r.align,r.align_until,r.resume_at=nil,nil,t+1.4
+    run.nav_stick,run.walk_detour,run.path,run.walk_direct=nil,nil,nil,nil
 end
 
 function plates.wait_lane(pos,exit,left,travel,pressure)
@@ -36337,7 +36353,9 @@ local function stage_step(hero)
 		if not run.backstage_since then
 			-- Gate JUST opened: purge stale closed-curtain nav cache & drop any old kite heading immediately!
 			run.backstage_since = t_now
-			run.barrier_cache, run.barrier_locked, run.barrier_tgt, run.in_vestibule, run.wall_cells, run.channel_wait, run.curtain_hold_t = nil, nil, nil, nil, nil, nil, nil
+            run.peel,run.breakout,run.flee_lock,run.contact,run.gate_flank,run.counter=nil,nil,nil,nil,nil,nil
+            run.escape_watch,run.breakout_stalls,run.swing=nil,nil,nil
+            run.barrier_cache, run.barrier_locked, run.barrier_tgt, run.in_vestibule, run.wall_cells, run.channel_wait, run.curtain_hold_t = nil, nil, nil, nil, nil, nil, nil
 			run.exit_route,run.nav_stick,run.progress,run.door_side_t=nil,nil,nil,nil
 			run.spot, run.path, run.mv, run.last_move, run.stuck_dirs = nil, nil, nil, nil, nil
 			run.walk_detour, run.walk_direct = nil, nil
@@ -36354,19 +36372,6 @@ local function stage_step(hero)
 		run.last_exit_goal=exit_goal
 		local rush_s=t_now-run.backstage_since
 		local dist_exit=(exit_goal-pos):Length2D()
-        if run.utility and route.phase=="approach" and dist_exit<=1350 and enc_c:find("^combat_")
-            and not is_boss_room_now and not shared.dc_dodger_pending and t_now>=(shared.dodge_until or 0)
-            and not NPC.IsStunned(hero) and not NPC.HasState(hero,Enum.ModifierState.MODIFIER_STATE_ROOTED)
-            and not fight.busy(hero) and not spot.active then
-            local q=plates.entry_point(route,pos,t_now)
-            if q then
-                set_task("backstage")
-                move_to(q,false)
-                return true
-            end
-        end
-        if run.utility and finale_phase~=3 and route.phase=="approach" and not is_boss_room_now and (not roshan_live or roshan_dist>1000) and ui.fight:Get()
-            and scope.gate_escape(hero,pos,fight.enemies(hero,pos,1050),t_now,exit_goal,hp_frac(hero),t_now<(route.escape_until or 0)) then return true end
 		if not route.farm_done and (route.farm_at or (dist_exit<=700 and roshan_live)) then
 			if open and not is_boss_room_now and not enc_c:find("^bonus_") and not enc_c:find("^sideshow_") and not enc_c:find("^minigame_")
 				and plates.exit_farm(hero,route,roshan,roshan_pos,t_now,fleft) then return true end
@@ -36429,7 +36434,7 @@ local function stage_step(hero)
 				return true
 			end
 		end
-		if route.phase=="approach" and not (roshan_live and roshan_dist<900) then
+		if route.phase=="approach" and dist_exit>1350 and not (roshan_live and roshan_dist<900) then
 			local bend=NAV.exit_bend(route,pos,exit_goal,t_now)
 			if bend then
 				if not run.utility then route.progress=t_now end
@@ -36440,7 +36445,6 @@ local function stage_step(hero)
 				return true
 			end
 		end
-		local eff_exit=path_length(pos,exit_goal)
 		local through_pt=plates.door_through_pt(hero,exit_goal,route.step)
 		local skip_door_clip=finale_phase==3 and dist_exit<=360
 		run.finale_commit_until=skip_door_clip and (t_now+0.25) or nil
@@ -36449,7 +36453,7 @@ local function stage_step(hero)
 			shared.goal={x=through_pt.x,y=through_pt.y,until_t=t_now+0.5}
 			local direct=NAV.clear_line_wide(pos,through_pt,22)
             route.clear_cross=direct
-			if route.step~=0 and (not direct or route.step==1 or route.step==2) then
+			if not direct and route.step~=0 then
 				local nudge=plates.door_side_step(route,pos)
 				if nudge then move_to(nudge,false); return true end
 			end
@@ -36460,6 +36464,19 @@ local function stage_step(hero)
 			end
 			return true
 		end
+        -- Same destination for pathing and crossing. Only align manually after
+        -- a real stall, and retire that fallback if it cannot make progress.
+        local eff_exit=path_length(pos,exit_goal)
+        if run.utility and dist_exit<=1350 and not roshan_live and not is_boss_room_now
+            and not shared.dc_dodger_pending and t_now>=(shared.dodge_until or 0)
+            and not hero_restricted(hero) and not spot.active then
+            local q=plates.recover_entry(route,pos,t_now)
+            if q then
+                set_task("backstage")
+                move_to(q,false)
+                return true
+            end
+        end
 		local hp = hp_frac(hero)
 		local exit_wp = waypoint(pos, through_pt)
 		shared.goal = {x = exit_wp.x, y = exit_wp.y, until_t = t_now + 2.5}
@@ -36571,7 +36588,8 @@ local function stage_step(hero)
 			or (eff_exit <= 2200 and hp > 0.36)
 			or (rush_s > 2.5 and eff_exit <= 4200 and hp > 0.32)))
 		-- FINALE phases: 3 always commits at the door; 2 commits from close range regardless of a camp
-		if finale_phase == 3 or (finale_phase == 2 and eff_exit <= 1600 and hp > 0.20) then direct_commit = true end
+		if finale_phase == 3 or (finale_phase == 2 and eff_exit <= 1600 and hp > 0.20)
+            or (run.utility and dist_exit<=1350 and not is_boss_room_now) then direct_commit=true end
 		-- Hysteresis: once committed (or mid-wall-detour), don't flap back to combat_step every 0.3s
 		if direct_commit then
 			run.rush_commit_until = t_now + 1.4
@@ -36612,7 +36630,7 @@ local function stage_step(hero)
 				end
 			end
 			set_task("backstage")
-			if finale_phase>=2 and direct_safe then
+			if direct_safe and (finale_phase>=2 or (run.utility and dist_exit<=1350)) then
 				move_to(through_pt,false,skip_door_clip)
 			else
 				walk_to(through_pt, false)
@@ -37619,7 +37637,7 @@ end
 function plates.check_spawn(v,pos)
     run.breakout,run.peel,run.escape_watch,run.breakout_stalls,run.contact=nil,nil,nil,nil,nil
     run.last_move,run.walk,run.path,run.nav_eta,run.nav_stick,run.walk_detour,run.walk_direct=nil,nil,nil,nil,nil,nil,nil
-    run.progress,run.exit_route,run.gate_flank,run.flee_lock,run.mv,run.spot=nil,nil,nil,nil,nil,nil
+    run.progress,run.exit_route,run.gate_flank,run.flee_lock,run.mv,run.spot,run.counter=nil,nil,nil,nil,nil,nil,nil
     if not v or not v.exit or v.room~=run.encounter or v.stage~=run.stage_start_at then return end
     local ax,ay=plates.landing_depth(v.exit)
     if not ax then return end
@@ -41503,7 +41521,10 @@ function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
                         local penalty=j%2==0 and cost[i] or (cost[i]+cost[i%12+1])*0.5
                         score=score-penalty*math.min(80,dist*0.45)
                     end
-					if goal_d>160 then score=score+(goal_d-(goal-dest):Length2D())*0.30 end
+					if goal_d>160 then
+                        local gain=goal_d-(goal-dest):Length2D()
+                        score=score+gain*((run.utility and goal_d>1200) and 0.65 or 0.30)
+                    end
 					if heading then score=score+math.cos(a-heading)*52 end
 					for _,u in ipairs(near) do
 					    local dx=dest.x-u.x-(u.vx or 0)*0.32
@@ -42346,12 +42367,30 @@ function scope.pack_forecast(pos,units,t)
             end
         end
     end
+    m.giant,m.closing=giant,closing
     m.surge=giant or closing>=4 or inside>=5 or (closing>=2 and inside>=2)
     local gate=not run.backstage_since and not run.backstage_open and run.hold and run.hold.exit
     local ax,ay=plates.landing_depth(gate)
     local depth=ax and ((pos.x-gate.x)*ax+(pos.y-gate.y)*ay)
     if depth and (depth<380 or depth>990 or math.abs((pos.x-gate.x)*ay-(pos.y-gate.y)*ax)>1650) then depth=nil end
     if n<3 and not giant and not depth then return false end
+    -- Sample beyond the landing, once per direction, only while pursued.
+    if m.surge or n>=4 then
+        local rays=m.forward or {}
+        m.forward=rays
+        if not m.sample_at or t-m.sample_at>=0.15 or (pos.x-m.sx)^2+(pos.y-m.sy)^2>96^2 then
+            m.sample_at,m.sx,m.sy=t,pos.x,pos.y
+            for i=1,12 do
+                rays[i]=plates.grid_ok(pos.x+RING.cos[i]*455,pos.y+RING.sin[i]*455,pos.z)
+            end
+        end
+        for i=1,12 do
+            if not rays[i] then
+                local corner=not rays[(i+10)%12+1] or not rays[i%12+1]
+                m.cost[i]=m.cost[i]+(corner and 5 or 1.4)
+            end
+        end
+    end
     for j=1,12 do
         local ux,uy=RING.cos[j],RING.sin[j]
         local score=0
@@ -42373,8 +42412,78 @@ function scope.pack_forecast(pos,units,t)
 end
 
 
+-- When several enemies converge, reserve short windows for real attacks.
+-- Always give the native spell dodge first refusal.
+function scope.counter_step(hero,pos,units,t,press,blocked,stalled)
+    if not run.utility or run.backstage_since or run.in_airlock or run.minigame or run.guard_zone
+        or shared.dc_dodger_pending or shared.dc_spotlight_active or t<(shared.dodge_until or 0)
+        or fight.busy(hero) or NPC.IsStunned(hero) or spot.active or not ui.fight:Get()
+        or spot.point_hazard(pos.x,pos.y,t)>=0.8 or (shared.danger_at and (shared.danger_at(pos.x,pos.y) or 0)>=0.8)
+        then return false end
+    local trapped=blocked>=9 or (press>=2 and stalled)
+    local f=run.counter
+    if not f or f.room~=run.encounter or f.hero~=hero or t<f.t or t-f.t>1 then
+        f={hero=hero,room=run.encounter,next=0,shot=0}
+        run.counter=f
+    end
+    f.t=t
+    if run.escape_map and run.escape_map.giant and not trapped then
+        f.hold=nil
+        return false
+    end
+    if t<(f.hold or 0) then return true end
+    if t<f.next then return false end
+    f.next=t+0.15
+    local range=(NPC.GetAttackRange(hero) or 150)+(NPC.GetAttackRangeBonus(hero) or 0)
+    local point=attack_point(hero)
+    local swinging,ready=attack_clock(hero,t,pos.x,pos.y,range,attack_interval(hero))
+    if swinging then f.next=t;return true end
+    local target,score=nil,math.huge
+    local contact=1.5
+    for _,u in ipairs(units) do
+        if u.npc and u.visible~=false and not u.decoy and (u.hp or 1)>0 then
+            local x,y=u.x-pos.x,u.y-pos.y
+            local d=math.sqrt(x*x+y*y)
+            if not u.ranged and not u.prio_destroy and not u.attack_only then
+                local closing=-(x*(u.vx or 0)+y*(u.vy or 0))/math.max(1,d)
+                local reach=(u.melee_range or 150)+(u.hull or 24)+24
+                contact=math.min(contact,(d-reach)/math.max(160,closing))
+            end
+            if ready and d<=range-8 then
+                local rank=(u.hp or 9999)+d*0.2
+                if trapped and d<160 then rank=rank-10000 end
+                if rank<score and clear_line(pos,Vector(u.x,u.y,pos.z)) then target,score=u.npc,rank end
+            end
+        end
+    end
+    local m=run.escape_map
+    local urgent=m and (m.giant or ((m.closing or 0)>=3 and blocked>=3))
+    if urgent and not trapped then contact=0.16 end
+    local cp=trapped and 0.38 or math.max(0.06,math.min(0.34,contact-0.09))
+    if fight_step(hero,units,true,true,{kiting=true,trapped=trapped,no_dash=true,max_cp=cp}) then
+        f.hold=math.min(t+0.50,run.next_order or t)
+        run.breakout,run.peel=nil,nil
+        set_task("fight")
+        return true
+    end
+    if target and t>=f.shot and not NPC.HasState(hero,Enum.ModifierState.MODIFIER_STATE_DISARMED)
+        and (trapped or contact>point+face_time(hero,target)+0.08) then
+        if start_swing(hero,target,t,point,units,false,true) then
+            f.shot=t+math.max(0.25,point)
+            if run.swing and run.swing.target==target then
+                f.hold=t+math.min(0.18,point)
+                f.next=t
+            end
+            run.breakout,run.peel=nil,nil
+            set_task("fight")
+            return true
+        end
+    end
+    return false
+end
+
 function scope.gate_escape(hero,pos,units,t,goal,hp,stalled,forecast_only)
-    if not run.utility or run.guard_zone or run.minigame or run.in_airlock or fight.brawl or spot.active
+    if not run.utility or run.backstage_since or run.guard_zone or run.minigame or run.in_airlock or fight.brawl or spot.active
         or shared.dc_spotlight_active or shared.dc_dodger_pending or t<(shared.dodge_until or 0)
         or NPC.IsStunned(hero) or NPC.HasState(hero,Enum.ModifierState.MODIFIER_STATE_ROOTED)
         or fight.busy(hero) then return false end
@@ -42399,13 +42508,14 @@ function scope.gate_escape(hero,pos,units,t,goal,hp,stalled,forecast_only)
     local i=math.floor(math.atan(gy,gx)*6/math.pi+0.5)%12+1
     local cost=run.utility.map_cost
     if not surge and not stalled and front<2 and walls<3 and press<2 and (not cost or cost[i]<2.5) then return false end
-    -- Limit voluntary flanks so an open gate cannot trigger endless circling.
+    scope.escape_progress(hero,pos,t,false)
+    if scope.counter_step(hero,pos,units,t,press,blocked,blocked_exits(hero,pos,t)~=nil) then return true end
+    -- Give the regular combat and path planner a turn after every short escape.
     local flank=run.gate_flank
     if not flank or flank.stage~=run.stage_start_at or flank.room~=run.encounter or t<flank.t or t-flank.t>1.45 then
         flank={stage=run.stage_start_at,room=run.encounter,t=t}
         run.gate_flank=flank
-    elseif not surge and not stalled and t-flank.t>0.72 and press<2 then return false end
-    scope.escape_progress(hero,pos,t,false)
+    elseif t-flank.t>0.65 and not (run.escape_map and run.escape_map.giant) then return false end
     shared.goal={x=goal.x,y=goal.y,until_t=t+0.6}
     return scope.breakout_step(hero,pos,near,t,goal,nil,blocked)
 end
@@ -42608,6 +42718,8 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 			return true
 		end
 	end
+    if run.utility and boxed and not exit_rush and not is_rooted and not is_tethered and not fight.brawl
+        and not door_left and scope.counter_step(hero,pos,units,t,press,blocked,jam~=nil or stuck_bodies) then return true end
 	local largo=hero_key(hero):gsub("_dc$","")=="largo"
 	if not (exit_rush or is_rooted or is_tethered or fight.brawl or NPC.IsStunned(hero))
 		and (boxed or (run.breakout and run.breakout.dest and t<run.breakout.until_t and press>0)) then
@@ -49116,7 +49228,7 @@ function plates.exit_plan(hero,goal,t)
         end
 	end
 	if phase~=r.phase then
-        r.align,r.clear_cross=nil,nil
+        r.align,r.clear_cross,r.align_until,r.resume_at=nil,nil,nil,nil
 		r.nudge=nil
 		run.last_move,run.path,run.nav_stick,run.walk_direct,run.walk_detour=nil,nil,nil,nil,nil
 	end
