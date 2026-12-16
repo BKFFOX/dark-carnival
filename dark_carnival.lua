@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.61"
+local DC_VERSION = "3.8.62"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -4541,6 +4541,48 @@ local function meteor(h)
 	return h and (h.label=="elite_meteoric_target" or h.label=="elite_meteoric") and h.x and h.y
 end
 
+function D.attack_exits(add,h,ctx,hull)
+	local dx,dy=ctx.target_x-h.x,ctx.target_y-h.y
+	local d=math.sqrt(dx*dx+dy*dy)
+	if d<1 then return end
+	local ux,uy=dx/d,dy/d
+	local r=h.r+hull+26
+	local reach=math.max(80,ctx.attack_range-32)
+	add(h.x+ux*r,h.y+uy*r,230)
+	for _,range in ipairs({reach,math.min(reach,math.max(120,reach*0.79))}) do
+		local a=(r*r+d*d-range*range)/(2*d)
+		if math.abs(a)<r then
+			local b=math.sqrt(r*r-a*a)
+			for sign=-1,1,2 do
+				add(h.x+ux*a-sign*uy*b,h.y+uy*a+sign*ux*b,330)
+			end
+		end
+	end
+end
+function D.wheel_intersections(add,lanes,hx,hy,t,ux,uy,mid,half_w)
+	local bx,by=hx-uy*mid,hy+ux*mid
+	local nx,ny,den
+	local offsets={}
+	for _,h in ipairs(lanes) do
+		local cross=uy*h.ux-ux*h.uy
+		if math.abs(cross)>0.42 then
+			local eta=((bx-h.x)*h.ux+(by-h.y)*h.uy)/h.spd+h.t0-t
+			if eta>-0.10 and eta<WHEEL_HORIZON then
+				if not nx then nx,ny,den=-h.uy,h.ux,cross end
+				if math.abs(h.ux*ny-h.uy*nx)>0.995 then
+					offsets[#offsets+1]=(h.x-bx)*nx+(h.y-by)*ny
+				end
+			end
+		end
+	end
+	table.sort(offsets)
+	for i=2,#offsets do
+		local along=(offsets[i]+offsets[i-1])/(2*den)
+		if offsets[i]-offsets[i-1]>=2*(half_w-HAZ.WHEEL_PAD) and along^2+mid^2<=480^2 then
+			add(bx+ux*along,by+uy*along,650)
+		end
+	end
+end
 local function build_candidates(hx, hy, hull, q, ctx, spot_sz, t, tether_anchor, lanes, ms)
 	local cands = {}
 	local n = 0
@@ -4754,6 +4796,7 @@ local function build_candidates(hx, hy, hull, q, ctx, spot_sz, t, tether_anchor,
 				local mid = (offsets[i]+offsets[i-1])/2
 				if math.abs(mid)<=540 and offsets[i]-offsets[i-1]>=2*(half_w-HAZ.WHEEL_PAD) then
 					add(hx+px*mid,hy+py*mid,480)
+                    if math.abs(mid)<=360 and #lanes<=24 then D.wheel_intersections(add,lanes,hx,hy,t,ux,uy,mid,half_w) end
 				end
 			end
 			-- When many lanes converge directly on the hero, keep the exact
@@ -4825,6 +4868,11 @@ local function build_candidates(hx, hy, hull, q, ctx, spot_sz, t, tether_anchor,
 		local r_exit = (pri.sh == "wheel_proj") and 250 or ((pri.r or 240) + hull + 38)
 		local dx, dy = hx - pri.x, hy - pri.y
 		local dl = math.sqrt(dx * dx + dy * dy)
+        if pri.r and (pri.nether_pre or pri.whip) and ctx and ctx.is_boss and ctx.target_x and ctx.target_y
+            and ctx.attack_range and not (ctx.kiting or ctx.exit_x or ctx.rush_door or spot_sz or q.outside_safe
+            or q.spread or tether_anchor or (lanes and #lanes>0)) then
+            D.attack_exits(add,pri,ctx,hull)
+        end
 		if pri.icicle_warning and dl>8 then
 			local a=math.atan(dy,dx)
 			for i=-2,2 do
@@ -5331,6 +5379,45 @@ do
     end
 end
 
+function D.blast_deadlines(t,filter)
+	local strikes={}
+	for _,h in ipairs(HAZ.active_list()) do
+		if h.nether_pre and h.r and h.y and h.x and h.t_hit and h.t_hit>t and filter(h,h.t_hit-t) then
+			strikes[#strikes+1]=h
+		end
+	end
+	table.sort(strikes,function(a,b) return a.t_hit<b.t_hit end)
+	return strikes
+end
+
+function D.blast_clearance(strikes,hx,hy,cx,cy,ms,t,turn,lag,hull,heading)
+	local x,y=hx,hy
+	if heading then
+		local dx,dy=heading.x-hx,heading.y-hy
+		local f=math.min(1,lag*ms/math.max(1,math.sqrt(dx*dx+dy*dy)))
+		x,y=hx+dx*f,hy+dy*f
+	end
+	local dx,dy=cx-x,cy-y
+	local walk=math.max(0.001,math.sqrt(dx*dx+dy*dy)/ms)
+	local first,second,px1,py1
+	for i,h in ipairs(strikes) do
+		local dt=h.t_hit-t
+		local f=math.max(0,math.min(1,(dt-turn-lag)/walk))
+		local px,py=x+dx*f,y+dy*f
+		if heading and dt<lag then px,py=hx+(x-hx)*dt/lag,hy+(y-hy)*dt/lag end
+		local gap=math.sqrt((px-h.x)^2+(py-h.y)^2)-h.r-hull
+		if i==1 then
+			first,px1,py1=gap,px,py
+		else
+			-- A second turn is possible after the first hit. Its best-case
+			-- reach only breaks ties between unsafe routes, never grants safety.
+			local spare=h.t_hit-strikes[1].t_hit-0.10
+			local reach=math.sqrt((px1-h.x)^2+(py1-h.y)^2)-h.r-hull+spare*ms
+			second=math.min(second or math.huge,math.max(gap,math.min(-1,reach)))
+		end
+	end
+	return first,second
+end
 local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 	local hx, hy, hz_z = hpos.x, hpos.y, hpos.z or 0
 	local t = def.gt
@@ -5407,6 +5494,8 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 		local len=math.max(135,math.min(430,ms*(q.min_tti or 0)+65))
 		cands[#cands+1]={x=hx+cur_ux*len,y=hy+cur_uy*len,bonus=380}
 	end
+    local strikes=q.primary and q.primary.nether_pre and D.blast_deadlines(t,filter_fn)
+    local heading=moving and ctx and ctx.move_goal
 	local best, best_sc, best_t_reach = nil, -math.huge, 99
 	for i = 1, #cands do
 		local c = cands[i]
@@ -5454,6 +5543,9 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 					if seg.cleave_gap<0 then rank=math.min(rank,1.92) end
 					if cur_ux and dist>10 then sc=sc+680*(dx*cur_ux+dy*cur_uy)/dist end
 				end
+                        if strictly_safe and enemies and #enemies>=3 and #enemies<=16 and (close_m or 0)>=2 then
+                            sc=sc-math.min(4,NAV.pack_pressure(hx,hy,cx,cy,enemies))*125
+                        end
 				local urgent=q.escape or HAZ.escape.urgent(q.primary) or swinging
 			if urgent then
 				sc=sc-seg.exposure*2600-ft*1350
@@ -5477,6 +5569,15 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
 				sc=sc+math.min(0.20,seg.bounce_slack)*2900
 				if strictly_safe and seg.bounce_slack<0 then rank,strictly_safe=2.8,false end
 			end
+			local front,back
+			if strikes then
+				sc=sc-t_reach*1400
+				front,back=D.blast_clearance(strikes,hx,hy,cx,cy,ms,t,ft,wheels.lag,def.hull,not c.is_commit and heading)
+				if front and (front<0 or (back and back<0)) and strictly_safe then
+					strictly_safe,rank=false,2
+				end
+			end
+                        if front then sc=sc+math.min(60,front)*12+math.min(40,back or 0)*6 end
 			if seg.blast_slack then
 				-- Prefer room for steering errors over staying in attack range.
 				sc=sc+math.min(0.28,seg.blast_slack)*3600
@@ -6233,6 +6334,48 @@ function D.wheel_pressure(pos,t)
 	end
 	return false
 end
+function D.close_volley(ctx,hx,hy,t,approaching)
+	if not (ctx and ctx.is_boss and ctx.target_x and ctx.target_y) or ctx.rush_door then return end
+	local tx,ty=ctx.target_x,ctx.target_y
+	local d2=(tx-hx)^2+(ty-hy)^2
+	if d2>450^2 or d2<1 then return end
+	for _,h in ipairs(HAZ.active_list()) do
+		if h.cog_marker and h.bounce and h.eta and h.eta>t and h.x and h.y
+			and (h.x-tx)^2+(h.y-ty)^2<=(h.r+75)^2
+			and (approaching or (h.x-hx)^2+(h.y-hy)^2<=(h.r+275)^2) then
+			return math.sqrt(d2)
+		end
+	end
+end
+
+-- Combat can resume with MOVE or ATTACK_MOVE as well as ATTACK_TARGET.
+-- Test the whole approach, including a destination beyond the boss.
+function D.crosses_volley(ctx,hx,hy,x,y,t)
+	if not (ctx and ctx.is_boss and ctx.target_x and ctx.target_y)
+		or ctx.kiting or ctx.exit_x or ctx.rush_door then return false end
+	local ax,ay=ctx.target_x-hx,ctx.target_y-hy
+	local dx,dy=x-hx,y-hy
+	local approach=ax*dx+ay*dy
+	if approach<=0 then return false end
+	local f=math.min(1,approach/math.max(1,dx*dx+dy*dy))
+	return (ax-dx*f)^2+(ay-dy*f)^2<235^2 and D.close_volley(ctx,hx,hy,t,true)~=nil
+end
+function D.order_segment(hx,hy,x,y,def,filter,turn,opts)
+	local seg=HAZ.eval_segment(hx,hy,x,y,def.gt,def.ms,filter,turn,opts or WHEEL_ORDER)
+	if not seg.pending_wheel or seg.wheel_hits or seg.imminent_mid then return seg end
+	local dx,dy=x-hx,y-hy
+	for _,h in ipairs(HAZ.active_list()) do
+		if h.sh=="wheel_proj" and h.x and h.y then
+			local lane=HAZ.wheel_forecast(h,def.gt)
+			if lane and filter(lane,lane.t0-def.gt) and HAZ.forecast_crossing(lane,hx,hy,dx,dy,
+				def.gt,turn,math.sqrt(dx*dx+dy*dy)/def.ms,def.hull,WHEEL_ORDER.lag,0.55) then
+				seg.wheel_hits,seg.imminent_mid=1,true
+				break
+			end
+		end
+	end
+	return seg
+end
 
 -- A breakout must be safe over the entire segment, even when starting
 -- in a warning. A redirected endpoint may be behind another creep.
@@ -6244,8 +6387,9 @@ function D.breakout_clear(hero,dest,ctx)
 	local function filter(h,tti)
 		return h.sh~="tracking" and should_dodge(h,tti,def,ctx and ctx.diff or 3,false,barrage)
 	end
-	local seg=HAZ.eval_segment(p.x,p.y,dest.x,dest.y,def.gt,def.ms,filter,
-		face_time(hero,dest.x,dest.y,p.z),WHEEL_ORDER)
+    if D.crosses_volley(ctx,p.x,p.y,dest.x,dest.y,def.gt) and HAZ.query(p.x,p.y,def.gt,filter).danger==0 then return false end
+	local seg=D.order_segment(p.x,p.y,dest.x,dest.y,def,filter,
+		face_time(hero,dest.x,dest.y,p.z))
 	return seg.end_danger==0 and not (seg.imminent_mid or seg.wheel_hits or seg.bounce
 		or seg.guarded or seg.outside_safe or seg.other_hit)
 end
@@ -6268,7 +6412,7 @@ function D.spell_clear(hero, pos, x, y, hold)
         return state.danger == 0
     end
     spell_route_opts.lag = WHEEL_ORDER.lag
-    local route = HAZ.eval_segment(pos.x,pos.y,x,y,def.gt,def.ms,function(h,tti)
+    local route = D.order_segment(pos.x,pos.y,x,y,def,function(h,tti)
         return should_dodge(h,tti,def,3,false,1)
     end,face_time(hero,x,y,pos.z or 0),spell_route_opts)
     return not route.imminent_mid and route.end_danger == 0 and not route.outside_safe
@@ -6371,7 +6515,8 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 		check_d = math.min(dl,math.max(check_d,2*(inside.primary.r+def.hull)+1))
 	end
 	local cx, cy = hx + (dx / dl) * check_d, hy + (dy / dl) * check_d
-	local seg = HAZ.eval_segment(hx, hy, cx, cy, def.gt, def.ms, filter_fn, face_time(hero,cx,cy,hz_z), WHEEL_ORDER)
+    if inside.danger==0 and not light and D.crosses_volley(context,hx,hy,cx,cy,def.gt) then return "block",nil end
+	local seg = D.order_segment(hx, hy, cx, cy, def, filter_fn, face_time(hero,cx,cy,hz_z))
 	local skillshot = HAZ.early_skillshot(seg.first_hit)
     local imminent = skillshot or seg.blast_hit or (kind == ORDER_ATK and seg.other_hit) or seg.bounce or seg.guarded or seg.wheel_hits or seg.outside_safe or seg.imminent_mid or (seg.end_danger > 0 and (seg.end_tti or 0) <= 0.55)
 	if not imminent or (kind ~= ORDER_ATK and dl < 30 and not skillshot and not seg.blast_hit and not seg.bounce and not seg.guarded and not seg.landing and not seg.wheel_hits) then
@@ -6401,7 +6546,7 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 		local sx, sy = hx + rx * step, hy + ry * step
 		local ok_d, ok_l = check_walkable(hx, hy, sx, sy, hz_z)
 		if ok_d and ok_l and not segment_bodyblocked(hx,hy,sx,sy,def.hull,blockers) then
-			local sseg = HAZ.eval_segment(hx, hy, sx, sy, def.gt, def.ms, filter_fn, face_time(hero,sx,sy,hz_z), WHEEL_ORDER)
+			local sseg = D.order_segment(hx, hy, sx, sy, def, filter_fn, face_time(hero,sx,sy,hz_z))
 			if not (sseg.guarded or sseg.wheel_hits or sseg.blast_hit or sseg.bounce or sseg.imminent_mid or sseg.outside_safe) and sseg.end_danger==0 then
 				local cpen = seg.wheel_hits and D.melee_pressure(sx,sy,enemies,def.hp_frac)
 					or creep_crowd_penalty(sx, sy, hx, hy, enemies, is_ranged_h, def.hp_frac, pack_info, kiting_f, is_boss_f)
@@ -6650,14 +6795,18 @@ function D.tick(hero, ctx)
             if length > 35 then fx,fy = dx/length,dy/length end
         end
 		if fx and fy then
-			local look_d = math.min(340, def.ms * 0.64)
+			local look_d = math.min(440, def.ms * 0.94)
+            if motion_goal then
+                local mx,my=motion_goal.x-hx,motion_goal.y-hy
+                look_d=math.min(look_d,math.sqrt(mx*mx+my*my))
+            end
 			local route = HAZ.eval_segment(hx,hy,hx+fx*look_d,hy+fy*look_d,def.gt,def.ms,function(h,tti)
                     return (h.sh ~= "zone" or h.t >= TIER_LETHAL or h.cc or h.burn)
                         and filter_fn(h,tti)
                 end,0,WHEEL_ORDER)
 			local hit = route.first_hit
 			local is_soft_zone = hit and hit.sh == "zone" and hit.t < TIER_LETHAL and not hit.cc and not hit.burn
-			local tti_lim = HAZ.early_skillshot(hit) and 0.72 or (hit and (hit.nether_pre or hit.wheel or HAZ.escape.urgent(hit) or hit.pie_size or hit.whoopie or hit.ranged_shot)) and 0.85 or ((hit and hit.layer == "lin" and hit.t >= TIER_LETHAL) and 0.75 or 0.45)
+			local tti_lim = HAZ.early_skillshot(hit) and 1.02 or (hit and (hit.nether_pre or hit.wheel or HAZ.escape.urgent(hit) or hit.pie_size or hit.whoopie or hit.ranged_shot)) and 0.85 or ((hit and hit.layer == "lin" and hit.t >= TIER_LETHAL) and 0.75 or 0.45)
 			-- `hit` ALREADY passed `filter_fn` (`should_dodge == true`): intercept any dodged linear projectile (incl. Diff 5 / barrage Bubble Cannon!)
 			if hit and not is_soft_zone and route.min_tti <= tti_lim
 				and (HAZ.early_skillshot(hit) or hit.t >= TIER_HEAVY or hit.cc or hit.wheel or hit.landing or hit.ranged_shot or hit.layer == "lin")
@@ -9237,6 +9386,32 @@ function H.burn_lane(h,t)
 	end
 end
 
+-- Infer missing shards only after a real outgoing icicle confirms the centre and rotation.
+function H.ice_fan(marker,start,launch,ux,uy,rule)
+    local prefix="icefan:"..tostring(marker.id or marker)..":"
+    local c,s=ux,uy
+    for k=1,7 do
+        c,s=(c-s)*0.70710678118655,(s+c)*0.70710678118655
+        local id=prefix..k
+        active[id]={id=id,layer="ice",sh="capsule",inferred_ice=true,guarded=true,radial_ray=true,
+            x=start.x,y=start.y,z=start.z or 0,t=TIER_LETHAL,dt="magic",dmax=1350,
+            ability_name=rule.ability,label="icicle",t0=launch,launch=launch,t_exp=launch+1.35,
+            w=100,r=100,dist=1500,spd=1200,ux=c,uy=s}
+    end
+    for _,ray in pairs(active) do
+        if ray.layer=="lin" and ray.radial_ray and ray.launch and math.abs(ray.launch-launch)<0.16
+            and ray.ox and ray.oy and (ray.ox-start.x)^2+(ray.oy-start.y)^2<=48^2 then
+            for k=1,7 do
+                local predicted=active[prefix..k]
+                if predicted and predicted.ux*ray.ux+predicted.uy*ray.uy>0.995 then
+                    active[prefix..k]=nil
+                    break
+                end
+            end
+        end
+    end
+    marker.fan_launch=launch
+end
 local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, name, previous)
 	local low = name:lower()
 	local rule = match_rule(LINEAR_RULES, low)
@@ -9278,6 +9453,16 @@ local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, nam
 	if previous then launch = math.min(previous.launch, launch) end
 	-- A bomb may report ordinary lich_icicle projectile names. Only associate rays from its landing point.
 	if rule and (rule.pat=="lich_icicle" or rule.pat=="icicle_bomb") then
+        local fan
+        for key,ray in pairs(active) do
+            if ray.inferred_ice and math.abs(ray.launch-launch)<0.16 and
+                (ray.x-start.x)^2+(ray.y-start.y)^2<=48^2 and ux*ray.ux+uy*ray.uy>0.995 then
+                active[key]=nil
+                rule=match_rule(LINEAR_RULES,"icicle_bomb")
+                range=length or rule.d
+                dist=math.max(0,range-traveled)
+            end
+        end
 		for _,h in pairs(active) do
 			if h.icicle_warning and h.x and h.y and t<=h.t_exp and (h.x-start.x)^2+(h.y-start.y)^2<=100^2 then
 				-- Release the preparatory buffer when the actual eight rays
@@ -9286,9 +9471,12 @@ local function register_linear(id, data, p, start, t, vx, vy, spd, traveled, nam
 				rule=match_rule(LINEAR_RULES,"icicle_bomb")
 				range=linear_range(data.distance) or linear_range(data.max_dist) or rule.d
 				dist=math.max(0,range-traveled)
+                if not h.fan_launch and (h.x-start.x)^2+(h.y-start.y)^2<=48^2 and
+                    math.abs(spd-1200)<=100 and math.abs(range-1500)<=100 and t-launch<0.25 then fan=h end
 				break
 			end
 		end
+        if fan then H.ice_fan(fan,start,launch,ux,uy,rule) end
 	end
 	if rule and rule.ability=="dark_carnival_sven_automaton_cleave_wave" then
 		for k,v in pairs(active) do
@@ -9830,7 +10018,7 @@ function H.on_particle_create(data)
 	active[id] = {
 		id = id, pt_idx = tostring(data.index), layer = "pt", sh = rule.sh,
 		ability_name = rule.ability,
-		burn = rule.pat=="cogliacci_bounce_burn", acid=rule.acid,
+		cog_marker=is_cog_marker, burn = rule.pat=="cogliacci_bounce_burn", acid=rule.acid,
 		guarded = rule.whip or rule.guarded or rule.pat=="cogliacci_bounce_burn" or rule.cp_cone_spec~=nil, whip = rule.whip, series_end = series_end,
 		icicle_warning=rule.icicle_warning, nether_pre = rule.nether_pre, pugna_warning = rule.pugna_warning, landing = rule.landing, wheel = (rule.sh == "wheel_proj") or (rule.wheel == true),
 		t = is_cog_marker and TIER_LETHAL or rule.t, dt = rule.dt or "magic",
@@ -11814,10 +12002,11 @@ end
 -- Returns: inside (bool), tti (seconds, 0 = active now), d_out (min distance to exit hitbox)
 function H.early_skillshot(h)
     if not h or h.sh == "tracking" or h.precaution then return false end
-    return (h.sh == "capsule" and (h.layer == "lin" or h.layer == "cast" or h.windup or h.ice_aim) and not h.wheel)
+    return (h.sh == "capsule" and (h.layer == "lin" or h.layer == "ice" or h.layer == "cast" or h.slide or h.charge or h.windup or h.ice_aim) and not h.wheel)
+        or (h.sh=="moving_unit" and (h.rolling or h.bounce or h.spire or h.trample or h.swipe_reach or h.ability_name~=nil))
         or h.icicle_warning or h.landing == "smash"
         or ((h.sh == "circle" or h.sh == "cone" or h.sh == "donut" or h.sh == "wheel_proj")
-            and (h.landing or (h.t_hit and h.t_hit > 0) or (h.layer == "cast" and not h.static_beam)))
+            and (not not h.landing or (h.t_hit and h.t_hit > 0) or (h.layer == "cast" and not h.static_beam)))
         or (h.sh == "zone" and (h.burn or h.acid or (h.ability_name and (h.dmax or 0) > 0)))
 end
 
@@ -12120,6 +12309,9 @@ local function moving_contact(h, x, y, dx, dy, t, turn, walk, hull, lag)
 	local settle = (linear and lag and lag > 0) and ((speed <= 500) and 1.35 or 0.90) or 0.50
 	-- The alert horizon is not a despawn time. A short forward step
 	-- can delay impact without ever leaving the rolling lane.
+    if linear and not h.wheel and lag and lag>0 and (h.layer=="lin" or h.windup) then
+        settle=math.max(settle,math.min(2.2,life-turn-walk))
+    end
 	if h.bounce and not linear then
 		life,settle = math.max(life,turn+walk+1.15),1.15
 	end
@@ -12252,14 +12444,16 @@ end
 
 -- Clip the walk at the estimated launch. A waiting wheel cannot hit on
 -- the extrapolated part of its lane behind the spawn point.
-function H.forecast_crossing(h,x,y,dx,dy,t,turn,walk,hull,lag)
+function H.forecast_crossing(h,x,y,dx,dy,t,turn,walk,hull,lag,settle)
 	local wait = h.t0-t
-	if walk <= 0 or wait >= turn+walk+lag then return false end
+	if walk <= 0 or wait >= turn+walk+lag+(settle or 0) then return false end
 	for i=0,2 do
 		local start = turn+lag*i/2
 		local f = math.max(0,(wait-start)/walk)
 		if f < 1 and wheel_contact(h,x+dx*f,y+dy*f,dx*(1-f),dy*(1-f),h.t0,
 			math.max(0,start-wait),walk*(1-f),hull,0,0) then return true end
+		if f>=1 and settle and wait<start+walk+settle and
+			wheel_contact(h,x+dx,y+dy,0,0,h.t0,0,0,hull,0,start+walk+settle-wait) then return true end
 	end
 	return false
 end
@@ -12351,6 +12545,7 @@ function H.eval_segment(x0, y0, x1, y1, t0, ms, filter_fn, turn, wheels)
 	for i=1,#active_list do
 		local h = active_list[i]
 		if h.x and h.y and h.sh ~= "tracking" and (not (wheels and wheels.spells_only) or H.early_skillshot(h) or h.wheel) then
+            if h.sh=="wheel_proj" and h.batch then seg.pending_wheel=true end
 			local impact, at_end, exposure, gap, clearance
 			if h.swipe_reach or h.trample or (h.spire and h.vx and h.vy) then
 				impact,at_end,exposure,clearance=H.escape.sweep(h,x0,y0,dx,dy,t0,turn,walk,hull,lag)
@@ -30141,6 +30336,80 @@ M.ACTIVE_CHARGE_SCORE = ACTIVE_CHARGE_SCORE
 M.ACTIVE_BONUS_SCORE = ACTIVE_BONUS_SCORE
 
 -- Classify any augment (UI `aug` table and/or internal entity `raw_name`) into exact mechanical role.
+function M.upper(s)
+	return (s:gsub("[a-z]",string.upper)
+		:gsub("\xD0([\xB0-\xBF])",function(c) return "\xD0"..string.char(c:byte()-32) end)
+		:gsub("\xD1([\x80-\x8F])",function(c) return "\xD0"..string.char(c:byte()+32) end)
+		:gsub("\xD1\x91","\xD0\x81"))
+end
+local function label(s)
+	return M.upper(tostring(s):gsub("<[^>]+>"," "):gsub("−","-"):gsub("–","-"):gsub("—","-"):gsub(" "," "))
+end
+local function curse_id(id)
+	if type(id)~="string" then return false end
+	local key=id:lower():gsub("^item_dark_carnival_affix_","")
+	return key=="eldritch" or key=="curse" or key=="cursed"
+		or (key:find("^eldritch_") and not key:find("^eldritch_grasp")) or key:find("^curse[d]?_")
+end
+local trade_names={
+	["KEENO'S COOLDOWN REDUCTION"]="tonko_cooldown_reduction",["KEENO'S AREA OF EFFECT"]="tonko_aoe_bonus",
+	["HEXED BARGAIN"]="life_broker_shop_discount",["ЗАКЛЯТАЯ СДЕЛКА"]="life_broker_shop_discount",
+	["GLASS CANNON"]="glass_cannon",["СТЕКЛЯННАЯ ПУШКА"]="glass_cannon",
+	["SHRINK"]="tiny_shrink",["СУШКА"]="tiny_shrink",["GROW"]="tiny_grow",["РОСТ"]="tiny_grow",
+	["БЫСТРЫЕ ПЕРЕЗАРЯДКИ СМЫШЛИКА"]="tonko_cooldown_reduction",
+	["БОЛЬШИЕ РАДИУСЫ СМЫШЛИКА"]="tonko_aoe_bonus",
+}
+local function trade_id(id)
+	if type(id)~="string" then return end
+	local key=id:lower():match("event_npc_(.+)$")
+	if key and (key=="glass_cannon" or key=="tiny_grow" or key=="tiny_shrink"
+		or key:find("^tonko_") or key:find("^splashy_") or key=="life_broker_shop_discount") then return key end
+end
+local function harmful_sign(line,sign)
+	local function has(token) return line:find(token,1,true)~=nil end
+	-- A cooldown reduction bonus and a shorter cooldown have opposite signs.
+	local lower_better=has("COOLDOWN") or has("ПЕРЕЗАР") or has("MANA COST") or has("РАСХОД МАН")
+		or has("ЗАТРАТ") or has("INTERVAL") or has("ИНТЕРВАЛ") or has("DELAY") or has("ЗАДЕРЖ")
+		or has("INCOMING DAMAGE") or has("DAMAGE TAKEN") or has("ПОЛУЧАЕМ") or has("ВХОДЯЩ")
+		or has("GOLD COST") or has("SHOP COST") or has("ЦЕНЫ В ЛАВКЕ") or has("СТОИМОСТ")
+	if has("REDUCTION") or has("УМЕНЬШЕН") or has("СОКРАЩЕН") or has("СНИЖЕН") then lower_better=false end
+	if has("SLOW") or has("ЗАМЕДЛ") or has("ENEMY") or has("ВРАГ") then return false end
+	return (sign=="+")==lower_better
+end
+
+function M.risk(aug,raw)
+	local a=type(aug)=="table" and aug or nil
+	if curse_id(raw) or (a and ((tonumber(a.rarity) or 1)<0 or a.eldritch or (type(a.eldritch_lines)=="table" and next(a.eldritch_lines)) or curse_id(a.ability) or curse_id(a.stat_id))) then
+		return "curse"
+	end
+	local title=a and a.title and label(a.title):match("^%s*(.-)%s*$") or ""
+	if title=="ELDRITCH" or title=="CURSED" or title=="CURSE" or title=="ЖУТКАЯ" or title:find("^ПРОКЛЯТ")
+		or (a and a.icon and tostring(a.icon):lower():find("/eldritch[._]")) then return "curse" end
+	local event=trade_id(raw) or (a and (trade_id(a.stat_id) or trade_id(a.ability))) or trade_names[title]
+	if event then return "tradeoff",event end
+	if not a then return end
+	local gain,loss=false,false
+	for _,text in ipairs(a.lines or {}) do
+		local line=label(text):gsub("(%d)%s*%-%s*(%d)","%1 TO %2")
+		if line:find("WEAKENS YOU",1,true) or line:find("ЖУТКАЯ ПРИМОЧКА",1,true) then return "curse" end
+		for sign in line:gmatch("([%+%-])%s*%d") do
+			if harmful_sign(line,sign) then loss=true else gain=true end
+		end
+	end
+	if loss then return gain and "tradeoff" or "curse" end
+end
+
+-- Only take a trade with a known upside and an acceptable downside.
+-- Unidentified mixed text is left for the player.
+function M.accept_trade(effect,prof)
+	if not effect or not prof then return false end
+	if effect=="tiny_grow" then return not prof.ranged and (prof.front or prof.surv or prof.pressure) end
+	if effect=="tonko_cooldown_reduction" then return TONKO_CDR_HEROES[prof.hero]==true end
+	if effect=="tonko_aoe_bonus" then return TONKO_AOE_HEROES[prof.hero]==true and not prof.pressure end
+	local up,down=effect:match("^splashy_%a+_(%a+)_(%a+)$")
+	return up~=nil and up==prof.primary and down~="str" and not (down=="int" and prof.dry)
+		and not (down=="agi" and prof.attacker)
+end
 function M.classify(aug, raw_name)
 	local rar = (type(aug) == "table" and tonumber(aug.rarity)) or 1
 	local ab = (type(aug) == "table" and tostring(aug.ability or "")) or ""
@@ -30149,6 +30418,8 @@ function M.classify(aug, raw_name)
 	local lines = (type(aug) == "table" and aug.lines) or {}
 	local blob = (tostring(raw_name or "") .. " " .. ab .. " " .. title .. " " .. icon .. " " .. table.concat(lines, " ")):lower()
 
+	local risk=M.risk(aug,raw_name)
+	if risk then return risk end
 	if rar < 0 or (type(aug) == "table" and aug.eldritch)
 		or blob:find("eldritch", 1, true) or blob:find("curse", 1, true)
 		or blob:find("жутк", 1, true) or blob:find("проклят", 1, true) or blob:find("weakens you", 1, true) then
@@ -30397,6 +30668,10 @@ end
 function M.best_socket(view, aug, raw_name, hero, ctx)
 	if not (view and view.cells and hero) then return nil end
 	local aug_kind = M.classify(aug, raw_name)
+	if aug_kind=="tradeoff" then
+		local _,effect=M.risk(aug,raw_name)
+		if not M.accept_trade(effect,ctx.prof) then return {kind="keep",aug_kind=aug_kind} end
+	end
 	local by_item = ctx.affix_by_item or {}
 	local sock_counts = ctx.sock_counts or {}
 	local bad_slots = ctx.bad_slots
@@ -32288,6 +32563,41 @@ local STEPS = {{1, 0, 1}, {-1, 0, 1}, {0, 1, 1}, {0, -1, 1}, {1, 1, 1.414}, {1, 
 M.GRID = GRID
 M.STEPS = STEPS
 
+function M.pack_pressure(hx,hy,x,y,units)
+	if not units or #units<3 then return 0 end
+	local dx,dy=x-hx,y-hy
+	local len=math.sqrt(dx*dx+dy*dy)
+	if len<1 then return 0 end
+	local ux,uy=dx/len,dy/len
+	local ahead=math.min(720,math.max(380,len+200))
+	local pressure=0
+	for i=1,#units do
+		local u=units[i]
+		if u.visible~=false and not (u.is_anchor or u.prio_destroy or u.decoy or u.caster_boss) then
+			local rx,ry=u.x-hx,u.y-hy
+			local d2=rx*rx+ry*ry
+			if d2<910^2 and not (u.ally_engaged and not u.on_me and d2>280^2) then
+				local vx,vy=(u.px and u.px-u.x or (u.vx or 0)*0.4),(u.py and u.py-u.y or (u.vy or 0)*0.4)
+				local v2=vx*vx+vy*vy
+				local k=v2>180^2 and 180/math.sqrt(v2) or 1
+				local a,b=rx*ux+ry*uy,ry*ux-rx*uy
+				local ap,bp=a+k*(vx*ux+vy*uy),b+k*(vy*ux-vx*uy)
+				-- Require the pack to lie ahead. A pursuer still behind
+				-- the hero must not make an open exit look closed.
+				if math.max(a,ap)>0 and math.min(a,ap)<ahead+180 then
+					local width=205+(u.hull or u.r or 24)
+					local side=b*bp<=0 and 0 or math.min(math.abs(b),math.abs(bp))
+					if side<width then
+						local depth=math.max(0,math.min(a,ap)-ahead)
+						local weight=(u.ranged and 0.55 or 1)*math.min(2,math.max(0.7,tonumber(u.threat) or (u.heavy and 2 or 1)))
+						pressure=pressure+weight*(1-side/width)*(1-depth/180)*math.min(1,math.max(a,ap)/90)
+					end
+				end
+			end
+		end
+	end
+	return pressure
+end
 local run = {}
 local shared = use("assets.dc_shared")
 local plates_ref = nil
@@ -34647,13 +34957,62 @@ function team.target_score(u)
 end
 
 -- Returns the single deterministic priority target from `units` (all 4 bots agree on the same unit).
-function team.priority_target(units)
+function team.engagements(hero)
+	if not hero or not Heroes or not Heroes.GetAll or not NPC.GetAttackTarget or not NPC.GetAttackRange or not Entity.GetTeamNum then return end
+	local frame=GlobalVars and GlobalVars.GetFrameCount and GlobalVars.GetFrameCount()
+    if frame and team.engagement_frame==frame and hero==team.engagement_hero then return team.engagement_map end
+    local from,team_id=Entity.GetAbsOrigin(hero),Entity.GetTeamNum(hero)
+	if not from then return end
+	local result
+	for _,a in ipairs(Heroes.GetAll() or {}) do
+		if a~=hero and Entity.IsEntity(a) and Entity.IsAlive(a) and not Entity.IsDormant(a)
+			and Entity.GetTeamNum(a)==team_id and not (NPC.IsIllusion and NPC.IsIllusion(a))
+			and not (NPC.IsTempestDouble and NPC.IsTempestDouble(a)) and not (NPC.IsStunned and NPC.IsStunned(a)) then
+			local n=NPC.GetAttackTarget(a)
+			if n and Entity.IsEntity(n) and Entity.IsAlive(n) and not Entity.IsDormant(n)
+				and Entity.GetTeamNum(n)~=team_id then
+				local p,q=Entity.GetAbsOrigin(a),Entity.GetAbsOrigin(n)
+				local reach=(NPC.GetAttackRange(a) or 150)+(NPC.GetAttackRangeBonus and NPC.GetAttackRangeBonus(a) or 0)+95
+				if p and q and math.abs((p.z or 0)-(from.z or 0))<300 and dist2d(from.x,from.y,p.x,p.y)<=3200
+					and dist2d(p.x,p.y,q.x,q.y)<=reach then
+					result=result or {}
+					result[n]=a
+				end
+			end
+		end
+	end
+	team.engagement_frame,team.engagement_hero,team.engagement_map=frame,hero,result
+    return result
+end
+
+function team.covered_finisher(a,u)
+	if not a or not u or not u.hp or u.immune or u.attack_only or u.no_basic_attack
+		or not NPC.IsAttacking or not NPC.IsAttacking(a) or NPC.IsRunning(a) then return false end
+	local from=Entity.GetAbsOrigin(a)
+	local reach=(NPC.GetAttackRange(a) or 150)+(NPC.GetAttackRangeBonus and NPC.GetAttackRangeBonus(a) or 0)+(u.hull or 24)
+	return from and u.x and u.y and dist2d(from.x,from.y,u.x,u.y)<=reach
+		and (NPC.GetMinDamage(a) or 0)+(NPC.GetBonusDamage(a) or 0)>=u.hp
+end
+
+function team.priority_target(units,hero,keep_focus)
 	if not units or #units == 0 then return nil end
+	if not NPC.GetMinDamage or not NPC.GetBonusDamage then hero=nil end
+	local active=hero and #units>1 and team.engagements(hero)
+	local hit=hero and math.max(1,(NPC.GetMinDamage(hero) or 0)+(NPC.GetBonusDamage(hero) or 0))
 	local best, best_sc, best_idx = nil, -1e9, math.huge
 	for i = 1, #units do
 		local u = units[i]
 		if u.visible ~= false and not u.decoy and u.npc then
 			local sc = team.target_score(u)
+			if hero and sc<550 and not u.big and not u.prio_destroy and not u.hero then
+				if (u.hp or math.huge)<=hit then
+					-- An ally in attack range can already finish this creep. Prefer
+					-- another target for this tick only. Do not interrupt Bex's setup.
+					local a=not keep_focus and active and active[u.npc]
+					local covered=team.covered_finisher(a,u)
+					sc=sc+(covered and -100 or 165)
+				elseif active and active[u.npc] then sc=sc+80 end
+			end
 			local idx = Entity.GetIndex(u.npc) or 0
 			if sc > best_sc + 0.01 or (math.abs(sc - best_sc) <= 0.01 and idx < best_idx) then
 				best, best_sc, best_idx = u, sc, idx
@@ -39564,7 +39923,7 @@ local function target_in_range(hero, units, hx, hy, range, z)
 	local focus_npc = run.focus
 	local recent = run.snap_physical and run.last_shot and now()-run.last_shot
 	local snap_lock = recent and recent>=0 and recent<0.85 and run.snap_target
-	local team_prio = (not fight.brawl) and TEAM.priority_target(units) or nil
+	local team_prio = (not fight.brawl) and TEAM.priority_target(units,hero,run.focus~=nil) or nil
 	local prio_npc = team_prio and team_prio.npc or nil
 	local cone=run.cleave and fight.tide_cone(hero,attack_point(hero))
 	local has_real = false
@@ -41020,7 +41379,7 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		finish=spot.elite_finish(hero,units,pos,range)
 		if finish then target=finish end
 	end
-	local team_focus = finish or ((not fight.brawl) and TEAM.priority_target(units) or nil)
+	local team_focus = finish or ((not fight.brawl) and TEAM.priority_target(units,hero,run.focus~=nil) or nil)
 	if team_focus and team_focus.npc then
 		local my_role = TEAM.roles(hero) or "?"
 		local ok_fn, fnm = pcall(NPC.GetUnitName, team_focus.npc)
@@ -55120,9 +55479,11 @@ return function(scope)
     scope.utility=A
     -- Fixed storage. Input comes from size_up and pressure_ring, never a second world scan.
     local rows, selected, distance = {},{},{}
+    local navigation=scope.use("assets.dc_nav")
     local hazard = scope.use("assets.dc_hazard")
     local dodge = scope.use("assets.dc_dodger")
-    local options = {{},{},{},{}}
+    local options = {}
+    for i=1,24 do options[i]={} end
 
     for i=1,10 do rows[i]={} end
     local min,max,sqrt,clock=math.min,math.max,math.sqrt,os.clock
@@ -55131,7 +55492,7 @@ return function(scope)
         E.cancel()
         A.at,A.last,A.room,A.hero,A.intent,A.until_t=nil,nil,nil,nil,nil,nil
         A.dx,A.dy,A.hold,A.cool,A.urgent,A.bad=nil,nil,nil,nil,nil,0
-        A.prev_hp,A.prev_at,A.ban,A.ban_t,A.frame=nil,nil,nil,nil,nil
+        A.prev_hp,A.prev_at,A.frame=nil,nil,nil
         A.was_safe=nil
         for i=1,10 do selected[i]=nil end
     end
@@ -55224,7 +55585,7 @@ return function(scope)
     local function mark(action,t)
         A.intent,A.until_t=action,t+0.48
     end
-    function A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,spell_clear)
+    function A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,spell_clear,path_clear)
         local hurt=A.prev_at and t-A.prev_at<0.45 and A.prev_hp-hp>=0.10
         local unsafe_stay = spell_clear and not spell_clear(0,0,min(0.82,max(0.40,point+0.22)))
         local urgent=boxed or unsafe_stay or hurt or hp<0.35
@@ -55233,9 +55594,9 @@ return function(scope)
         local light=(A.cool and t<A.cool) or #units>24
         A.urgent,A.prev_hp,A.prev_at=urgent,hp,t
         A.at=t+(light and 0.26 or urgent and 0.105 or 0.155)
-        if #units==0 or #units>64 or (A.frame and start-A.frame>0.004) then return end
+        if (#units==0 and not unsafe_stay) or #units>64 or (A.frame and start-A.frame>0.004) then return end
         local n=collect(units,pos,light and 6 or 10,target)
-        if n==0 then return end
+        if n==0 and not unsafe_stay then return end
         local can_hit=not unsafe_stay and ready and target and not boxed and target.visible~=false and not target.decoy
         local base=simulate(n,0,0,0,0,can_hit,point,light)
         local weight=(ranged and 1.18 or 0.78)+(1-hp)*1.25+(hurt and 0.5 or 0)
@@ -55254,7 +55615,7 @@ return function(scope)
             for sector=1,12,step do
                 local i=sector
                 if light and not A.open[i] then i=i+1 end
-                if A.open[i] and not (A.ban==i and t<A.ban_t) then
+                if A.open[i] then
                     local ux,uy=ring.cos[i],ring.sin[i]
                     local first=boxed and 2 or 1
                     for j=first,2 do
@@ -55262,6 +55623,9 @@ return function(scope)
                         local dx,dy=ux*len,uy*len
                         local risk=simulate(n,dx,dy,min(1,ms*0.18/len),min(1,ms*0.43/len),false,point,light)
                         local score=-weight*risk-(j==1 and 0.12 or 0.38)
+                        if urgent and not light and #units>=3 and #units<=12 then
+                            score=score-min(4,navigation.pack_pressure(pos.x,pos.y,pos.x+dx,pos.y+dy,units))*0.30
+                        end
                         if not boxed then score=score+bias[offset+1+j] end
                         if target and ranged then
                             local tx=target.x-pos.x+(target.vx or 0)*0.5-dx
@@ -55270,11 +55634,11 @@ return function(scope)
                         end
                         if not A.open[i%12+1] and not A.open[(i+10)%12+1] then score=score-0.65+(boxed and bias[offset+4] or 0) end
                         if A.hold and t<A.hold then score=score+0.42*(ux*A.dx+uy*A.dy) end
-                        if spell_clear and score>best then
+                        if (spell_clear or path_clear) and score>best then
                             local rank = option_count+1
                             while rank>1 and score>options[rank-1].score do rank=rank-1 end
-                            if rank<=4 then
-                                option_count=min(4,option_count+1)
+                            if rank<=#options then
+                                option_count=min(#options,option_count+1)
                                 for k=option_count,rank+1,-1 do
                                     local src,dst=options[k-1],options[k]
                                     dst.score,dst.i,dst.j,dst.dx,dst.dy=src.score,src.i,src.j,src.dx,src.dy
@@ -55295,7 +55659,7 @@ return function(scope)
         for k=1,option_count do
             local opt=options[k]
             if clock()-start>0.0016 then A.cool=t+1; return end
-            if spell_clear(opt.dx,opt.dy) then
+            if (not path_clear or path_clear(opt.dx,opt.dy)) and (not spell_clear or spell_clear(opt.dx,opt.dy)) then
                 return boxed and "breakout" or opt.j==1 and "kite" or "retreat",opt.i,opt.dx,opt.dy
             end
         end
@@ -55313,18 +55677,23 @@ return function(scope)
                 return dodge.spell_clear(hero,pos,pos.x+dx,pos.y+dy,hold)
             end
         end
-        local action,i,dx,dy=A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,spell_clear)
+        local dest,hull
+        local function path_clear(x,y)
+            if A.frame and clock()-A.frame>0.004 then return false end
+            hull=hull or NPC.GetHullRadius(hero) or 24
+            local endpoint=Vector(pos.x+x,pos.y+y,pos.z)
+            if not check_lane(pos,endpoint,near,hull,phased) then return false end
+            if not check_safe(hero,pos,endpoint,hull,t) then return false end
+            dest=endpoint
+            return true
+        end
+        local action,i,dx,dy=A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,spell_clear,path_clear)
         if not action then return false end
         if action=="attack" then
             if shoot and shoot(true) then E.observe(action,A.context,t,hp,pos); mark(action,t); return true end
             return false
         end
-        local dest=Vector(pos.x+dx,pos.y+dy,pos.z)
-        local hull=NPC.GetHullRadius(hero) or 24
-        if (A.frame and clock()-A.frame>0.004) or not check_lane(pos,dest,near,hull,phased) or not check_safe(hero,pos,dest,hull,t) then
-            A.ban,A.ban_t=i,t+0.38
-            return false
-        end
+        if not dest or (A.frame and clock()-A.frame>0.004) then return false end
         if boxed then
             if not move(dest) then return false end
         elseif not move(dest.x,dest.y,action,true) then return false
@@ -71782,7 +72151,16 @@ end
 
 ---@return number worth, boolean? main, boolean? top_scroll
 local function augment_worth(aug, host, prof, v, state)
-	local rarity = aug.rarity or 1
+	local rarity = tonumber(aug.rarity) or 1
+    local lib=B.AUG or use("assets.dc_augments")
+    local risk,effect=lib.risk(aug,aug.stat_id)
+    if risk and rarity>=0 then
+        aug.fit=risk
+        if risk=="tradeoff" and lib.accept_trade(effect,prof) then
+            return (LEVEL_GOLD[rarity] or 280)*0.45,false,false
+        end
+        return -240,false,false
+    end
 	if rarity < 0 then
 		local loss = 0
 		for _, line in ipairs(aug.lines) do loss = loss + line_gold(line, prof) end
