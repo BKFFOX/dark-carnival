@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.68"
+local DC_VERSION = "3.8.69"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -40693,9 +40693,171 @@ do
             for i=1,4 do seed(m,k+offsets[i]) end
         end
     end
+    -- Local atlas is optional. Only read the directory and one relevant
+    -- record at a time. Never use a template as authority for a move.
+    local atlas_path=(Engine.GetCheatDirectory() or ""):gsub("[\\/]$","").."\\assets\\data\\map_db.json"
+    local function read_atlas(offset,size)
+        local f=assert(io.open(atlas_path,"rb"))
+        local ok,s=pcall(function()
+            if offset then
+                assert(size>0 and size<=32768 and offset>=0 and offset<4194304)
+                assert(f:seek("set",offset)==offset)
+                return f:read(size)
+            end
+            return f:read("l")
+        end)
+        pcall(f.close,f)
+        assert(ok and type(s)=="string" and #s<=32768 and (not size or #s==size))
+        return s
+    end
+    local function locations(text)
+        local a={}
+        for x,y in text:gmatch("(%-?%d+),(%-?%d+)") do
+            a[#a+1]=tonumber(x);a[#a+1]=tonumber(y)
+        end
+        return a
+    end
+    local function candidate(a,id)
+        assert(id:match("^[a-z0-9_]+$"))
+        local start,n=a.index:match('"'..id..'":%[(%d+),(%d+)%]')
+        local s=read_atlas(#a.index+1+tonumber(start),tonumber(n))
+        -- Runtime records have a fixed layout. Validate their alphabet and
+        -- lengths without parsing the full grid with the general JSON decoder.
+        local rid,name,w,h,x,y,trees,enemies,crates,mask=s:match(
+            '^{"id":"([a-z0-9_]+)","name":"([a-z0-9_/]+)","w":(%d+),"h":(%d+),"x":(%-?%d+),"y":(%-?%d+),"trees":"([0-9,;%-]*)","enemies":"([0-9,;%-]*)","crates":"([0-9,;%-]*)","mask":"([01]+)"}$')
+        local rec={id=rid,name=name,w=tonumber(w),h=tonumber(h),x=tonumber(x),y=tonumber(y),
+            trees=trees,enemies=enemies,crates=crates,mask=mask}
+        assert(rid==id and rec.w*rec.h==#mask and rec.w>0 and rec.h>0
+            and rec.x%64==0 and rec.y%64==0)
+        rec.xy=locations(rec.trees)
+        rec.spawns,rec.boxes=locations(rec.enemies),locations(rec.crates)
+        return rec
+    end
+    local function collect_trees(a,pos)
+        local x,y=floor(pos.x/2048),floor(pos.y/2048)
+        local list,seen={},{}
+        for bx=x-3,x+3 do for by=y-3,y+3 do
+            local bucket=run._map_tree_chunks[key(bx,by)]
+            if bucket then
+                for j=1,#bucket,3 do
+                    local tx,ty=floor(bucket[j+1]+0.5),floor(bucket[j+2]+0.5)
+                    if math.abs(tx-pos.x)<6144 and math.abs(ty-pos.y)<6144 then
+                        local k=tx*131072+ty
+                        if not seen[k] then
+                            seen[k]=true
+                            list[#list+1]=tx; list[#list+1]=ty
+                        end
+                    end
+                end
+            end
+        end end
+        a.list,a.seen=list,seen
+    end
+    local function match_room(a,r,pos)
+        local xy=r.xy
+        local n=#xy//2
+        if n<8 then return true end
+        local best,runner=r.best or 0,r.runner or 0
+        local tried=r.tried or {}
+        local anchors=min(6,n)
+        local start=os.clock()
+        local budget=0
+        for anchor=r.anchor or 0,anchors-1 do
+            local i=1+2*floor(anchor*n/anchors)
+            for k=r.from or 1,#a.list,2 do
+                if budget>=192 or (budget>0 and budget%32==0 and os.clock()-start>0.00022) then
+                    r.anchor,r.from,r.best,r.runner,r.tried=anchor,k,best,runner,tried
+                    return false
+                end
+                budget=budget+1
+                local x=a.list[k]-xy[i]
+                local y=a.list[k+1]-xy[i+1]
+                if x%64==0 and y%64==0 and pos.x>=x+r.x and pos.y>=y+r.y
+                    and pos.x<x+r.x+r.w*64 and pos.y<y+r.y+r.h*64 then
+                    local code=x*131072+y
+                    if not tried[code] then
+                        tried[code]=true
+                        local hits=0
+                        for j=1,#xy,2 do
+                            if a.seen[code+xy[j]*131072+xy[j+1]] then hits=hits+1 end
+                            if j==15 and hits<2 then break end
+                        end
+                        if hits>best then
+                            runner,best=best,hits
+                            r.ox,r.oy=x,y
+                        else runner=max(runner,hits) end
+                    end
+                end
+            end
+            r.from=nil
+        end
+        r.tried=nil
+        if best<8 or best/n<0.65 or best-runner<3 then return true end
+        r.score,r.matches=best/n,best
+        if not a.top or r.score>a.top.score then
+            a.next_score,a.top=a.top and a.top.score or 0,r
+        else a.next_score=max(a.next_score or 0,r.score) end
+        return true
+    end
+    local function atlas_step(m,pos,t)
+        local a=m.atlas
+        if not a or a.room~=run.encounter then
+            m.template=nil
+            a={room=run.encounter,step=0}
+            m.atlas=a
+            if ui.atlas_status then ui.atlas_status(nil) end
+        end
+        if a.stop or not run._map_tree_chunks or not a.room or not a.room:match("^combat_[a-z0-9_]+$") then return end
+        if a.next_t and t<a.next_t then return end
+        a.next_t=t+0.045
+        if not a.index then
+            a.index=read_atlas()
+            assert(a.index:sub(1,13)=='{"version":1,' and a.index:sub(-11)=='"runtime":[')
+            local rooms=a.index:match('"'..a.room..'":%[([^%]]*)%]')
+            a.ids={}
+            for id in (rooms or ""):gmatch('"([a-z0-9_]+)"') do a.ids[#a.ids+1]=id end
+            if #a.ids==0 or #a.ids>16 then a.stop=true end
+            return
+        end
+        if not a.list then collect_trees(a,pos);return end
+        if a.step<#a.ids then
+            if not a.rec then a.rec=candidate(a,a.ids[a.step+1]);return end
+            if not match_room(a,a.rec,pos) then return end
+            a.rec=nil;a.step=a.step+1
+            return
+        end
+        if a.top and a.top.score-a.next_score>=0.15 then
+            local r=a.top
+            r.left,r.bottom=(r.ox+r.x)//64,(r.oy+r.y)//64
+            m.template=r
+            if ui.atlas_status then ui.atlas_status(r) end
+            a.stop=true
+        elseif (a.retries or 0)<2 then
+            a.retries=(a.retries or 0)+1;a.next_t=t+2
+            a.step,a.top,a.next_score=0,nil,nil
+        else a.stop=true end
+        a.list,a.seen=nil,nil
+    end
+    function scope.atlas_tick(m,pos,t)
+        if m.atlas and m.atlas.stop and m.atlas.room==run.encounter then return end
+        local ok=pcall(atlas_step,m,pos,t)
+        if not ok then
+            m.atlas={stop=true,room=run.encounter}
+            m.template=nil
+        end
+    end
+    local function template_wall(r,k)
+        local x,y=k//4096-1024-r.left,k%4096-1024-r.bottom
+        if x<0 or y<0 or x>=r.w or y>=r.h then return false end
+        return r.mask:byte(1+y*r.w+x)==48
+    end
+
+
     local function occupied(m,k,t)
         local cells=run.wall_cells
-        return m.tiles[k]==-1 or (m.trees and m.trees[k]) or (cells and cells[k] and cells[k]>t)
+        local tile=m.tiles[k]
+        return tile==-1 or (m.trees and m.trees[k]) or (cells and cells[k] and cells[k]>t)
+            or (m.template and tile~=1 and template_wall(m.template,k))
     end
     local function penalty(m,x,y,ux,uy,t)
         local cx,cy=floor(x/64),floor(y/64)
@@ -40714,6 +40876,16 @@ do
             local b=key(floor((x+ax*184)/64),floor((y+ay*184)/64))
             if not occupied(m,a,t) and not occupied(m,b,t) then exits=exits+1 end
         end
+        if m.template and exits>0 then
+            local far=0
+            for i=-1,1 do
+                local ax,ay=ux-uy*i*0.56,uy+ux*i*0.56
+                local a=key(floor((x+ax*320)/64),floor((y+ay*320)/64))
+                local b=key(floor((x+ax*480)/64),floor((y+ay*480)/64))
+                if not occupied(m,a,t) and not occupied(m,b,t) then far=far+1 end
+            end
+            cost=cost+(far==0 and 1.2 or far==1 and 0.4 or 0)
+        end
         return cost+(exits==0 and 4 or exits==1 and 1.4 or 0)
     end
     function scope.scan_escape(pos,t)
@@ -40729,6 +40901,7 @@ do
         local start=os.clock()
         local cache=plates.get_tree_cache()
         m.trees=cache and cache.cells
+        scope.atlas_tick(m,pos,t)
         -- Refresh nearby obstacles before spending any budget on distant terrain.
         seed(m,cell)
         for j=1,8 do
@@ -57332,6 +57505,22 @@ do
     local actions=ru and {attack="Атака",kite="Смена позиции",retreat="Отход",breakout="Выход из окружения"}
         or {attack="Attack",kite="Kite",retreat="Retreat",breakout="Break out"}
     local shown_action
+    local atlas=tasks:Find("Combat room map") or tasks:Label("Combat room map")
+    function ui.atlas_status(r)
+        if not r then
+            atlas:ForceLocalization(ru and "Карта · проверка местности" or "Map · terrain scan")
+            atlas:ToolTip(ru and "Если комнату нельзя определить однозначно, используются данные текущего матча."
+                or "Uses current terrain when no unique room matches.")
+            return
+        end
+        local name=r.name:match("[^/]+$") or r.id
+        atlas:ForceLocalization((ru and "Карта · " or "Map · ")..name)
+        atlas:ToolTip(string.format(ru and "Совпало деревьев %d из %d. Возможные точки появления врагов — %d, ящиков — %d. Реальное появление зависит от волны."
+            or "Matched %d of %d trees. Possible spawn points for enemies and crates — %d and %d. Actual spawns depend on the wave.",
+            r.matches,#r.xy//2,#r.spawns//2,#r.boxes//2))
+    end
+    ui.atlas_status(nil)
+    atlas:Visible(false)
     local exp=tasks:Find("Combat style experience") or tasks:Label("Combat style experience")
     exp:Visible(false)
     local labels=ru and {"атака","смена позиции","отход","прорыв"} or {"attack","kite","retreat","breakout"}
@@ -57366,6 +57555,7 @@ do
         if selected ~= choice then
             detail:ForceLocalization(hints[choice+1])
             exp:Visible(choice==4)
+            atlas:Visible(choice==4)
             detail:ToolTip(tips[choice+1])
         end
         selected, current, why = choice, active, reason
