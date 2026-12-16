@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.60"
+local DC_VERSION = "3.8.61"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -3874,6 +3874,8 @@ local function should_dodge(hz, tti, def, diff, rush_door, barrage_mult)
 	-- Compute real post-mitigation damage vs current HP early (used by barrier, rush_door, and chip trade!)
 	-- A shield sufficient for one tick does not cover a full Trample or a burning patch.
 	if HAZ.escape.urgent(hz) then return true,"escape" end
+    -- A registered damaging spell takes priority over maintaining DPS.
+    if HAZ.early_skillshot(hz) then return true, "skillshot" end
 	local d_idx = math.max(1, math.min(5, tonumber(diff) or 3))
 	local mult = (hz.barrage and barrage_mult and barrage_mult > 1) and barrage_mult or 1
 	-- The spell KV contains projectile geometry only. On high difficulty the
@@ -3923,7 +3925,7 @@ local function should_dodge(hz, tti, def, diff, rush_door, barrage_mult)
 	if hz.t == TIER_LETHAL then return true, "lethal" end
 
 	-- 5) Estimate real post-mitigation damage vs current HP
-    if HAZ.early_skillshot(hz) then return true, "skillshot" end
+
 	if pct >= 0.42 then return true, "heavy_dmg" end
 
 	local thresh = CHIP_THRESH[d_idx] or 0.12
@@ -3942,6 +3944,7 @@ end
 
 -- Channel preservation: never cancel Freezing Field / Shriek / Illuminate / Mortimer Kisses for chip damage!
 local function should_break_channel(q, def)
+    if q.skillshot_soon and q.min_tti <= 0.82 then return true end
 	if q.outside_safe or q.has_cc or q.max_tier >= TIER_LETHAL then return true end
 	if q.max_tier >= TIER_HEAVY and def.hp_frac < 0.55 then return true end
 	return false
@@ -6253,6 +6256,24 @@ end
 -- Returns: action ("allow" | "redirect" | "block"), new_pos (Vector?)
 -- Hold an already issued short sidestep only while the original request is
 -- still compatible and the remaining segment is clear on this tick.
+local spell_route_opts = {spells_only=true, lag=WHEEL_DELAY, safe_only=true}
+function D.spell_clear(hero, pos, x, y, hold)
+    if #HAZ.active_list()==0 then return true end
+    local def = hero_defenses(hero)
+    if hold then
+        local state = HAZ.query(pos.x,pos.y,def.gt,function(h,tti)
+            return (HAZ.early_skillshot(h) or h.wheel) and tti<=hold
+                and should_dodge(h,tti,def,3,false,1)
+        end)
+        return state.danger == 0
+    end
+    spell_route_opts.lag = WHEEL_ORDER.lag
+    local route = HAZ.eval_segment(pos.x,pos.y,x,y,def.gt,def.ms,function(h,tti)
+        return should_dodge(h,tti,def,3,false,1)
+    end,face_time(hero,x,y,pos.z or 0),spell_route_opts)
+    return not route.imminent_mid and route.end_danger == 0 and not route.outside_safe
+end
+
 function D.keep_sidestep(prev,hero,p,dest_x,dest_y,def,blockers,filter)
 	if not (prev and prev.pos and prev.start) then return false end
 	local age=def.gt-prev.at
@@ -6304,7 +6325,7 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 		local dx, dy = tp.x - hx, tp.y - hy
 		-- Already in attack range (zero movement needed) -> ALLOW 100% DPS!
 		if dx * dx + dy * dy <= math.max(1, atk_r + melee_hulls(hero,target) - 8) ^ 2 then
-			if inside.primary and (HAZ.early_skillshot(inside.primary) or inside.primary.ice_aim or inside.primary.spire or inside.primary.wheel
+			if inside.primary and (HAZ.early_skillshot(inside.primary) or inside.skillshot_soon or inside.primary.ice_aim or inside.primary.spire or inside.primary.wheel
 				or (inside.primary.guarded and inside.primary.sh=="capsule")) then return "block",nil end
 			return "allow", pos
 		end
@@ -6335,7 +6356,7 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 		-- Never replace a pending escape with a chase. Stationary attacks
 		-- already returned above. Movement out of the zone remains possible.
 		if kind == ORDER_ATK then return "block", nil end
-		if not (inside.primary and (HAZ.early_skillshot(inside.primary) or inside.primary.wheel or inside.primary.nether_pre or inside.primary.guarded or inside.primary.pie_size or inside.primary.whoopie or inside.primary.ranged_shot)) then return "allow", pos end
+		if not (inside.primary and (inside.skillshot_soon or HAZ.early_skillshot(inside.primary) or inside.primary.wheel or inside.primary.nether_pre or inside.primary.guarded or inside.primary.pie_size or inside.primary.whoopie or inside.primary.ranged_shot)) then return "allow", pos end
 	end
 	local dx, dy = dest_x - hx, dest_y - hy
 	local dl = math.sqrt(dx * dx + dy * dy)
@@ -6401,7 +6422,7 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 	end
 	if best_sx then
 		-- Never redirect a kiting hero straight into a dense melee swarm just to dodge a non-lethal zone!
-		if best_sc < -420 and kind ~= ORDER_ATK and not seg.blast_hit and not seg.guarded and seg.max_tier < TIER_LETHAL and not seg.wheel_hits and not seg.landing then
+		if best_sc < -420 and kind ~= ORDER_ATK and not skillshot and not seg.blast_hit and not seg.guarded and seg.max_tier < TIER_LETHAL and not seg.wheel_hits and not seg.landing then
 			return "allow", pos
 		end
 		detour_side, detour_until = best_side, def.gt + 0.38
@@ -6409,7 +6430,7 @@ function D.filter_order(hero, kind, target, pos, diff, context, active)
 	end
 	-- Already safe and every forward route crosses a pending impact or heavy incoming projectile (e.g. Pugna Decrepify orbs).
 	-- NEVER send HOLD_POSITION while rushing an open backstage door OR surrounded by melee creeps (freezes hero to death!).
-	if seg.blast_hit or seg.bounce or seg.guarded or seg.outside_safe or (kind == ORDER_ATK and seg.other_hit) then return "block", nil end
+	if skillshot or seg.blast_hit or seg.bounce or seg.guarded or seg.outside_safe or (kind == ORDER_ATK and seg.other_hit) then return "block", nil end
 	if (seg.landing or seg.wheel_hits or (seg.imminent_mid and seg.max_tier >= TIER_HEAVY))
 		and not rush_door and (seg.wheel_hits or (close_melee or 0) < 2) then
 		return "block", nil
@@ -6436,7 +6457,7 @@ end
 function D.tick(hero, ctx)
 	if ctx then ctx.under_pressure=false end
 	enemy_snapshot=nil
-	D.issued_step = false
+	D.issued_step, D.protect_step = false, false
 	shared.dc_dodger_native_active = D.sync_umbrella(true)
 	D.running = true -- includes waiting for the platform switch to turn off
 	D.active = false
@@ -6622,6 +6643,12 @@ function D.tick(hero, ctx)
 	end
 	if q.danger <= 0 and not q.outside_safe and can_walk and #HAZ.active_list()>0 and NPC.IsRunning(hero) then
 		local fx, fy = hero_forward(hero)
+        local motion_goal = ctx and ctx.move_goal
+        if motion_goal then
+            local dx, dy = motion_goal.x - hx, motion_goal.y - hy
+            local length = math.sqrt(dx*dx+dy*dy)
+            if length > 35 then fx,fy = dx/length,dy/length end
+        end
 		if fx and fy then
 			local look_d = math.min(340, def.ms * 0.64)
 			local route = HAZ.eval_segment(hx,hy,hx+fx*look_d,hy+fy*look_d,def.gt,def.ms,function(h,tti)
@@ -6634,10 +6661,11 @@ function D.tick(hero, ctx)
 			-- `hit` ALREADY passed `filter_fn` (`should_dodge == true`): intercept any dodged linear projectile (incl. Diff 5 / barrage Bubble Cannon!)
 			if hit and not is_soft_zone and route.min_tti <= tti_lim
 				and (HAZ.early_skillshot(hit) or hit.t >= TIER_HEAVY or hit.cc or hit.wheel or hit.landing or hit.ranged_shot or hit.layer == "lin")
-				and not (rush_door and hit.t < TIER_LETHAL and hit.landing ~= "smash" and not HAZ.escape.urgent(hit)) then
+				and not (rush_door and hit.t < TIER_LETHAL and hit.landing ~= "smash" and not HAZ.escape.urgent(hit) and not HAZ.early_skillshot(hit)) then
 				q.primary, q.min_tti, q.danger = hit, route.min_tti, route.max_danger
 				q.max_tier, q.has_cc, q.all_exact_tti = route.max_tier, hit.cc, false
 				predictive_intercept = true
+                q.skillshot_soon = HAZ.early_skillshot(hit)
 			end
 		end
 	end
@@ -6790,6 +6818,9 @@ function D.tick(hero, ctx)
 			end
 		end
 	end
+    D.protect_step = (q.skillshot_soon or HAZ.early_skillshot(q.primary)) == true
+    if D.protect_step and ctx then ctx.under_pressure = true end
+
 	if spot_sz and ctx and ctx.lifesteal and not (track or q.outside_safe or q.spread)
 		and q.danger<=0 and not (ctx_reason=="pchan" or NPC.IsChannellingAbility(hero))
 		and ctx.lifesteal(hero,hpos,def.gt,spot_sz) then
@@ -7039,7 +7070,7 @@ function D.tick(hero, ctx)
 	end
 	-- The old chase order can still be active when the salvo first appears.
 	-- Stop it only if standing here is safe and every reachable step is worse.
-	if predictive_intercept and q.primary and (q.primary.nether_pre or q.primary.guarded or q.primary.bounce or q.primary.landing or q.primary.wheel or (q.primary.sh == "capsule" and q.primary.t >= TIER_HEAVY))
+	if predictive_intercept and q.primary and (D.protect_step or q.primary.nether_pre or q.primary.guarded or q.primary.bounce or q.primary.landing or q.primary.wheel or (q.primary.sh == "capsule" and q.primary.t >= TIER_HEAVY))
 		and not spotlight_drift and (not best_pt or not best_pt.safe) then
 		local stay = HAZ.eval_segment(hx,hy,hx,hy,def.gt,def.ms,filter_fn,0,WHEEL_ORDER)
 		if not stay.outside_safe and not stay.imminent_mid and stay.end_danger == 0 then
@@ -11782,8 +11813,12 @@ end
 -- Exact geometric hit test of one hazard against point (px, py) at time t_eval.
 -- Returns: inside (bool), tti (seconds, 0 = active now), d_out (min distance to exit hitbox)
 function H.early_skillshot(h)
-    return h and ((h.sh == "capsule" and (h.layer == "lin" or h.windup or h.ice_aim) and not h.wheel)
-        or h.icicle_warning or h.landing == "smash")
+    if not h or h.sh == "tracking" or h.precaution then return false end
+    return (h.sh == "capsule" and (h.layer == "lin" or h.layer == "cast" or h.windup or h.ice_aim) and not h.wheel)
+        or h.icicle_warning or h.landing == "smash"
+        or ((h.sh == "circle" or h.sh == "cone" or h.sh == "donut" or h.sh == "wheel_proj")
+            and (h.landing or (h.t_hit and h.t_hit > 0) or (h.layer == "cast" and not h.static_beam)))
+        or (h.sh == "zone" and (h.burn or h.acid or (h.ability_name and (h.dmax or 0) > 0)))
 end
 
 local function eval_one(hz, px, py, t_eval, hull)
@@ -12315,7 +12350,7 @@ function H.eval_segment(x0, y0, x1, y1, t0, ms, filter_fn, turn, wheels)
 	end
 	for i=1,#active_list do
 		local h = active_list[i]
-		if h.x and h.y and h.sh ~= "tracking" then
+		if h.x and h.y and h.sh ~= "tracking" and (not (wheels and wheels.spells_only) or H.early_skillshot(h) or h.wheel) then
 			local impact, at_end, exposure, gap, clearance
 			if h.swipe_reach or h.trample or (h.spire and h.vx and h.vy) then
 				impact,at_end,exposure,clearance=H.escape.sweep(h,x0,y0,dx,dy,t0,turn,walk,hull,lag)
@@ -37276,6 +37311,9 @@ local function selfplay_on_update_body()
 			else
 				dctx.target_x, dctx.target_y = nil, nil
 			end
+            local last_walk = run.last_move
+            dctx.move_goal = last_walk and last_walk.pos and last_walk.sent_t and t-last_walk.sent_t < 0.65
+                and t>=last_walk.sent_t and last_walk.pos or nil
 			local v4clock=os.clock()
 			local took = dd.tick(hero, dctx)
 			if took and run.utility then scope.experience.interrupt() end
@@ -37303,11 +37341,11 @@ local function selfplay_on_update_body()
 				end
 				run._was_dc_dodge = true
 				set_task("dc_dodge", dd.last_reason)
-				if run._is_largo and ui.fight:Get() and not largo_paused and not dd.issued_step and not fight.busy(hero)
+				if not dd.protect_step and run._is_largo and ui.fight:Get() and not largo_paused and not dd.issued_step and not fight.busy(hero)
 					and fight.largo_beat_tick(hero,TAG,false,true,run.task=="backstage",scope.spell_user_enabled) then return end
 				-- Cast-While-Stepping: fire instant no-turn items/spells only once moving (never race frame-0 move!)
 				if shared.dc_spotlight_active or dd.last_reason=="release_sharpshooter" or (dd.cm_until and t<dd.cm_until) or dd.last_reason=="stop_freezing_field" or dd.last_reason=="spotlight_stop_kisses" or (dd.cookie_until and t<dd.cookie_until) then return end
-				if not dctx.under_pressure and ui.fight:Get() and t >= (run.next_dodge_cast or 0) and NPC.IsRunning(hero) then
+				if not dd.protect_step and not dctx.under_pressure and ui.fight:Get() and t >= (run.next_dodge_cast or 0) and NPC.IsRunning(hero) then
 					run.next_dodge_cast = t + 0.16
 					dodge_cast(hero)
 				end
@@ -55082,6 +55120,10 @@ return function(scope)
     scope.utility=A
     -- Fixed storage. Input comes from size_up and pressure_ring, never a second world scan.
     local rows, selected, distance = {},{},{}
+    local hazard = scope.use("assets.dc_hazard")
+    local dodge = scope.use("assets.dc_dodger")
+    local options = {{},{},{},{}}
+
     for i=1,10 do rows[i]={} end
     local min,max,sqrt,clock=math.min,math.max,math.sqrt,os.clock
     function A.reset()
@@ -55182,9 +55224,10 @@ return function(scope)
     local function mark(action,t)
         A.intent,A.until_t=action,t+0.48
     end
-    function A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring)
+    function A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,spell_clear)
         local hurt=A.prev_at and t-A.prev_at<0.45 and A.prev_hp-hp>=0.10
-        local urgent=boxed or hurt or hp<0.35
+        local unsafe_stay = spell_clear and not spell_clear(0,0,min(0.82,max(0.40,point+0.22)))
+        local urgent=boxed or unsafe_stay or hurt or hp<0.35
         if A.at and t<A.at and not (urgent and not A.urgent) then return end
         local start=clock()
         local light=(A.cool and t<A.cool) or #units>24
@@ -55193,7 +55236,7 @@ return function(scope)
         if #units==0 or #units>64 or (A.frame and start-A.frame>0.004) then return end
         local n=collect(units,pos,light and 6 or 10,target)
         if n==0 then return end
-        local can_hit=ready and target and not boxed and target.visible~=false and not target.decoy
+        local can_hit=not unsafe_stay and ready and target and not boxed and target.visible~=false and not target.decoy
         local base=simulate(n,0,0,0,0,can_hit,point,light)
         local weight=(ranged and 1.18 or 0.78)+(1-hp)*1.25+(hurt and 0.5 or 0)
         local offset=E.context(hp,blocked,n)
@@ -55203,8 +55246,9 @@ return function(scope)
         local reward=can_hit and (0.50+1.30/max(1,target.hits_to_kill or 6)) or 0
         if not ranged and hp>0.65 and run.frontline then reward=reward+0.9 end
         local stay=reward+(can_hit and bias[offset+1] or 0)-weight*base-max(0,blocked-5)*0.20
-        local best,action,index,x,y=boxed and -math.huge or stay+0.36,nil,nil,nil,nil
-        if boxed or base>0.15 or blocked>=5 then
+        local best,action,index,x,y=(boxed or unsafe_stay) and -math.huge or stay+0.36,nil,nil,nil,nil
+        local option_count = 0
+        if boxed or unsafe_stay or base>0.15 or blocked>=5 then
             local ms=max(100,min(650,NPC.GetMoveSpeed(hero) or 320))
             local step=light and 2 or 1
             for sector=1,12,step do
@@ -55226,7 +55270,19 @@ return function(scope)
                         end
                         if not A.open[i%12+1] and not A.open[(i+10)%12+1] then score=score-0.65+(boxed and bias[offset+4] or 0) end
                         if A.hold and t<A.hold then score=score+0.42*(ux*A.dx+uy*A.dy) end
-                        if score>best then
+                        if spell_clear and score>best then
+                            local rank = option_count+1
+                            while rank>1 and score>options[rank-1].score do rank=rank-1 end
+                            if rank<=4 then
+                                option_count=min(4,option_count+1)
+                                for k=option_count,rank+1,-1 do
+                                    local src,dst=options[k-1],options[k]
+                                    dst.score,dst.i,dst.j,dst.dx,dst.dy=src.score,src.i,src.j,src.dx,src.dy
+                                end
+                                local opt=options[rank]
+                                opt.score,opt.i,opt.j,opt.dx,opt.dy=score,i,j,dx,dy
+                            end
+                        elseif score>best then
                             best,index,x,y=score,i,dx,dy
                             action=boxed and "breakout" or j==1 and "kite" or "retreat"
                         end
@@ -55236,6 +55292,13 @@ return function(scope)
             end
         end
         if clock()-start>0.0008 then A.cool=t+1; return end
+        for k=1,option_count do
+            local opt=options[k]
+            if clock()-start>0.0016 then A.cool=t+1; return end
+            if spell_clear(opt.dx,opt.dy) then
+                return boxed and "breakout" or opt.j==1 and "kite" or "retreat",opt.i,opt.dx,opt.dy
+            end
+        end
         if action then return action,index,x,y end
         if can_hit and hp>=0.42 and base*weight<1.6 and blocked<7 then return "attack" end
     end
@@ -55244,7 +55307,13 @@ return function(scope)
     function A.step(hero,pos,units,near,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,move,shoot,check_lane,check_safe,phased)
         if shared.dc_dodger_pending or shared.dc_spotlight_active or scope.spot.active
             or t<(shared.dodge_until or 0) or run.minigame or run.in_airlock or run.dialog then return false end
-        local action,i,dx,dy=A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring)
+        local spell_clear
+        if #hazard.active_list()>0 then
+            spell_clear=function(dx,dy,hold)
+                return dodge.spell_clear(hero,pos,pos.x+dx,pos.y+dy,hold)
+            end
+        end
+        local action,i,dx,dy=A.plan(hero,pos,units,t,hp,ranged,range,ready,point,target,boxed,blocked,ring,spell_clear)
         if not action then return false end
         if action=="attack" then
             if shoot and shoot(true) then E.observe(action,A.context,t,hp,pos); mark(action,t); return true end
@@ -55266,7 +55335,9 @@ return function(scope)
         A.hold,A.dx,A.dy=t+0.35,ring.cos[i],ring.sin[i]
         shared.kiting_until=t+0.28
         if action~="kite" then run.style_pressure_until=t+0.50 end
-        E.observe(action,A.context,t,hp,pos,dx,dy)
+        if not run.redirect_move then
+            E.observe(action,A.context,t,hp,pos,dx,dy)
+        end
         mark(action,t)
         return true
     end
