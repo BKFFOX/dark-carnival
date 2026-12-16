@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.65"
+local DC_VERSION = "3.8.66"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -5087,6 +5087,16 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
                 local v=state.track[npc]
                 if not v or t-v.last>0.45 then v={}; state.track[npc]=v end
                 local swing=NPC.IsAttacking(npc)
+                if state.learning and v.expected and not v.used then
+                    if t>=v.expected and t<=v.expected+0.09 and state.sent and state.sent>=v.stamp-0.18
+                        and state.sent<v.expected and dist>reach+8 and (pos.x-v.hx)^2+(pos.y-v.hy)^2>=36^2 then
+                        v.clear=true
+                    end
+                    if t>v.expected+0.21 then
+                        if v.clear and t<v.expected+0.46 then state.learning.contact_clear(v.group) end
+                        v.used=true
+                    end
+                end
                 local ap=NPC.GetAttackAnimPoint(npc) or 0
                 if ap<=0 or ap>1.5 then ap=0.32 end
                 if swing and not v.swing then
@@ -5098,6 +5108,13 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
                 v.last,v.swing=t,swing
                 if v.start and t>=v.start+v.period then
                     v.start=swing and t or nil
+                end
+                if state.learning then
+                    if not v.start and v.expected and t<v.expected-0.07 then v.used=true end
+                    if swing and v.start and v.stamp~=v.start and dist<=reach+65 then
+                        v.stamp,v.expected,v.group=v.start,v.start+ap,state.group
+                        v.hx,v.hy,v.clear,v.used=pos.x,pos.y,false,false
+                    end
                 end
                 local vx,vy=u.vx or 0,u.vy or 0
                 local closing=min(600,max(0,-(vx*x+vy*y)/max(dist,1)))
@@ -5119,8 +5136,8 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
                 local advance=min(gap,closing*min(eta,0.65))
                 local scale=1-advance/max(1,dist)
                 local clearance=reach+28+own*lag
-                local spare=impact-lag-max(0,clearance-dist+advance)/ms
-                if ranged and own>0 and gap<(own+closing)*(lag+0.20)
+                local spare=impact-lag-max(0,clearance-dist+advance)/ms-(state.lead or 0)
+                if ranged and own>0 and gap<(own+closing)*(lag+0.20+(state.lead or 0))
                     and not v.start then urgent=true end
                 if spare<=0.13 or ((ranged or swing) and spare<=point+0.21 and (closing>0 or swing or gap==0)) then urgent=true end
                 n=n+1
@@ -40712,6 +40729,20 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
     local last=run.last_move
     c.walk=last and last.sent_t and t>=last.sent_t and t-last.sent_t<0.6
         and (t-last.sent_t<0.15 or NPC.IsRunning(hero)) and last.pos or nil
+    c.learning=run.utility and scope.experience or nil
+    c.group,c.lead=1,0
+    if c.learning then
+        local n=0
+        for _,u in ipairs(units) do
+            if u.melee_range and u.visible~=false and not (u.ranged or u.decoy or u.prio_destroy or u.attack_only
+                or u.caster_boss or (u.ally_engaged and not u.on_me))
+                and (u.x-pos.x)^2+(u.y-pos.y)^2<(u.melee_range+(u.hull or 24)+hull+160)^2 then
+                n=n+1
+                if n==2 then c.group=2;break end
+            end
+        end
+        c.lead=c.learning.contact_lead(c.group)
+    end
     local urgent=dd.contact_plan(hero,pos,units,t,ms,hull,ranged,point,RING,run.utility and run.utility.open,c)
     local function clear(dest)
         return breakout_lane(pos,dest,near,hull,false)
@@ -42283,8 +42314,8 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
                 for j=1,c.n do
                     local r=c.threats[j]
                     local gap=math.sqrt((dx-r.x)^2+(dy-r.y)^2)
-                    if gap<r.d and gap<r.r and (ranged or r.impact<point+0.45) then
-                        local near_edge=math.max(0,r.d-r.r)
+                    if gap<r.d and gap<r.r+c.ms*c.lead and (ranged or r.impact<point+0.45+c.lead) then
+                        local near_edge=math.max(0,r.d-r.r-c.ms*c.lead)
                         if near_edge>48 then
                             dest=Vector(hx+(x-hx)*near_edge/len,hy+(y-hy)*near_edge/len,pos.z)
                             run.spot.x,run.spot.y=dest.x,dest.y
@@ -45153,7 +45184,10 @@ function selfplay.OnEntityHurt(data)
 				end
 				p.now=p.now+amount
 				local capacity=math.max(1,Entity.GetMaxHealth(data.target))
-				if run.utility then scope.experience.hurt(amount,capacity) end
+				if run.utility then
+                    scope.experience.hurt(amount,capacity)
+                    scope.experience.contact_hit(data,t)
+                end
 				if p.now+p.last>=capacity*0.15 then p.until_t=t+0.85 end
 			end
 		end
@@ -55786,6 +55820,57 @@ return function(scope)
     for i=1,48 do E.bias[i]=0 end
     local first,count,damage,interrupted=1,0,0,0
     local hero_id,dirty,readable,last_ui,alive
+    -- Per-hero contact timing, in 25 ms increments. No storage access on the combat path.
+    local contact={hits=0,level={0,0},clean={0,0}}
+    local function load_contact(key)
+        contact.hits,contact.valid,contact.dirty=0,false,false
+        for i=1,2 do contact.level[i],contact.clean[i]=0,0 end
+        if not (key and scope.persistent) then return end
+        local ok,s=pcall(cfg.ReadString,"dc_contact_v1",key,"")
+        if not ok or type(s)~="string" or #s>32 then return end
+        if s=="" then contact.valid=true; return end
+        local n,a,b,c,d=s:match("^1,(%d+),([0-6]),([0-6]),([0-4]),([0-4])$")
+        if not n or tonumber(n)>999999999 then return end
+        contact.hits,contact.valid=tonumber(n),true
+        contact.level[1],contact.level[2]=tonumber(a),tonumber(b)
+        contact.clean[1],contact.clean[2]=tonumber(c),tonumber(d)
+    end
+    local function save_contact()
+        if not (contact.valid and contact.dirty and hero_id and scope.persistent) then return end
+        local s=table.concat({1,contact.hits,contact.level[1],contact.level[2],contact.clean[1],contact.clean[2]},",")
+        local ok,res=pcall(cfg.WriteString,"dc_contact_v1",hero_id,s)
+        if ok and res~=false then
+            local good,val=pcall(cfg.ReadString,"dc_contact_v1",hero_id,"")
+            if good and val==s then contact.dirty=false end
+        end
+    end
+    function E.contact_lead(group)
+        if alive and run.utility and not run.in_airlock and not run.minigame then
+            return contact.level[group]*0.025
+        end
+        return 0
+    end
+    function E.contact_hit(data,t)
+        if not alive or not run.utility or run.in_airlock or run.minigame or data.ability or not data.source then return end
+        local c=run.contact
+        if not c or c.hero~=data.target or c.room~=run.encounter or t<c.t or t-c.t>0.25 then return end
+        local v=c.track[data.source]
+        if not v or not v.expected or v.used or t<v.stamp or math.abs(t-v.expected)>0.21 then return end
+        v.used=true
+        local k=v.group
+        contact.hits=min(999999999,contact.hits+1)
+        contact.level[k],contact.clean[k]=min(6,contact.level[k]+1),0
+        contact.dirty=true
+    end
+    function E.contact_clear(k)
+        if not alive or not run.utility or contact.level[k]==0 then return end
+        contact.clean[k]=contact.clean[k]+1
+        if contact.clean[k]>=5 then
+            contact.level[k],contact.clean[k]=contact.level[k]-1,0
+        end
+        contact.dirty=true
+    end
+
     -- The four families only influence tie-breaking between viable routes.
     -- Keep feedback separate from the existing per-hero combat model.
     local clearance={0,0,0,0}
@@ -55859,10 +55944,11 @@ return function(scope)
     end
     local function present()
         if ui.show_experience then
-            ui.show_experience(E.episodes,E.deaths,E.last,readable and scope.persistent,dirty or (save_pending and read_ok),E.last_hp,E.last_zone,trained,clearance)
+            ui.show_experience(E.episodes,E.deaths,E.last,readable and scope.persistent,dirty or (save_pending and read_ok) or (contact.dirty and contact.valid),E.last_hp,E.last_zone,trained,clearance,contact)
         end
     end
     function E.cancel()
+        run.contact=nil
         if scope.shared.dc_feedback==E then scope.shared.dc_feedback=nil end
         for i=1,6 do pending[i].id,pending[i].hero=nil,nil end
         first,count,damage,interrupted,alive=1,0,0,0,false
@@ -55870,8 +55956,13 @@ return function(scope)
     end
     -- Fixed, versioned numeric format. Config is the same storage as run history.
     function E.save()
+        local changed=contact.dirty or save_pending
+        save_contact()
         save_steps()
-        if not (hero_id and dirty and readable and scope.persistent) then return end
+        if not (hero_id and dirty and readable and scope.persistent) then
+            if changed then present() end
+            return
+        end
         local parts={"1",E.episodes,E.deaths,E.last or 0,E.last_hp or 0,E.last_zone or 0}
         for i=1,48 do parts[i+6]=floor(E.bias[i]*1000+0.5) end
         local text=table.concat(parts,",")
@@ -55909,6 +56000,7 @@ return function(scope)
             E.episodes,E.deaths,E.last,E.last_hp,E.last_zone=0,0,0,0,0
             for i=1,48 do E.bias[i]=0 end
             restore_steps(key)
+            load_contact(key)
             if key and scope.persistent then
                 local ok,v=pcall(cfg.ReadString,section,key,"")
                 readable=ok and restore(v or "")
@@ -55936,6 +56028,7 @@ return function(scope)
         if count>0 and amount>0 then damage=damage+amount/max(1,max_hp) end
     end
     function E.interrupt()
+        run.contact=nil
         if count>0 then interrupted=interrupted+1 end
     end
     local function learn(r,reward,weight)
@@ -55946,7 +56039,7 @@ return function(scope)
         dirty=true
     end
     function E.sample(hero,t,hp)
-        if run.in_airlock or run.minigame then count=0; return end
+        if run.in_airlock or run.minigame then count=0; run.contact=nil; return end
         if E.next_sample and t<E.next_sample then return end
         E.next_sample=t+0.12
         local pos
@@ -55967,7 +56060,7 @@ return function(scope)
             end
             first=first%16+1;count=count-1
         end
-        if (dirty or save_pending) and (not last_ui or t-last_ui>=4) then present(); last_ui=t end
+        if (dirty or save_pending or contact.dirty) and (not last_ui or t-last_ui>=4) then present(); last_ui=t end
     end
     function E.death(t)
         if not alive or run.in_airlock or run.minigame then E.cancel(); return end
@@ -56932,7 +57025,7 @@ do
     local exp=tasks:Find("Combat style experience") or tasks:Label("Combat style experience")
     exp:Visible(false)
     local labels=ru and {"атака","смена позиции","отход","прорыв"} or {"attack","kite","retreat","breakout"}
-    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps)
+    function ui.show_experience(n,deaths,last,persistent,pending,hp,zone,trained,steps,contact)
         local flag=not persistent and (ru and " · в памяти" or " · session") or pending and " *" or ""
         exp:ForceLocalization(string.format(ru and "Опыт · %d   Смерти · %d%s" or "Samples · %d   Deaths · %d%s",n,deaths,flag))
         local name=labels[last] or (ru and "нет данных" or "unknown")
@@ -56948,6 +57041,12 @@ do
             note=string.format(ru and "\nV4 учёл попаданий после шага — %d. Запас для снарядов, лучей, кругов и зон — %d / %d / %d / %d."
                 or "\nV4 matched hits after movement: %d. Margins for projectiles, beams, circles and zones: %d / %d / %d / %d.",
                 trained,12*steps[1],12*steps[2],12*steps[3],12*steps[4])
+        end
+        if contact then
+            note=note..string.format(ru and "\nБлижний бой · учтено попаданий %d. Запас на отход от одного врага +%d мс, от группы +%d мс."
+                or "\nMelee hits matched %d. Extra lead time against one enemy +%d ms, against a group +%d ms.",
+                contact.hits,25*contact.level[1],25*contact.level[2])
+            if not contact.valid then note=note..(ru and " Только этот сеанс." or " Session only.") end
         end
         exp:ToolTip((ru and ("Оценённые решения текущего героя. Последнее действие перед смертью — "..name..". * Опыт ожидает сохранения в перерыве, после смерти или по окончании матча.")
             or ("Evaluated decisions for this hero. Last action before death — "..name..". * Pending save at a break, death or match end."))..note)
