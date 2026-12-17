@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.81"
+local DC_VERSION = "3.8.82"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -42007,7 +42007,7 @@ end
 
 -- Remember several real failures at the same place. A single rejected
 -- bearing allowed two adjacent lanes to trade places on every retry.
-function scope.contact_evade(hero,pos,units,near,t,ranged,point,early)
+function scope.contact_evade(hero,pos,units,near,t,ranged,point,early,forecast)
     local dd=run._dodger
     local c=run.contact
     if not c or hero~=c.hero or c.room~=run.encounter or t<c.t or t-c.t>0.6 then
@@ -42035,6 +42035,8 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point,early)
         c.lead=c.learning.contact_lead(c.group)
     end
     local urgent=dd.contact_plan(hero,pos,units,t,ms,hull,ranged,point,RING,not early and run.utility and run.utility.open or nil,c)
+    -- While escaping a pack, rank the same lanes without sending a competing order.
+    if forecast then return urgent,c end
     local function clear(dest)
         return plates.grid_ok(dest.x,dest.y,pos.z) and breakout_lane(pos,dest,near,hull,false)
             and breakout_safe(hero,pos,dest,hull,t)
@@ -42138,12 +42140,17 @@ function scope.preempt_pack(hero,pos,units,t,hp,goal)
     end
     local hurt=run.hit_at and t>=run.hit_at and t-run.hit_at<1.35
     local stuck=t-w.at>0.42 and (hurt or contact>=2)
-    if not ((heavy and (hurt or count>=2 or hp<0.7)) or (count>=3 and (contact>0 or count>=5))
+    local caution=scope.experience.risk()
+    local closing=caution>=3 and count>=3 and (hurt or heavy or contact>0 or count>=4)
+    if not (closing or (heavy and (hurt or count>=2 or hp<0.7)) or (count>=3 and (contact>0 or count>=5))
         or (stuck and contact>0) or (contact>=2 and (hurt or hp<0.58))) then return false end
     if fight.busy(hero) then return false end
     if not goal and run.hold and run.hold.pos then goal=run.hold.pos end
     scope.scan_escape(pos,t)
     local map=run.utility.map_cost
+    local urgent,impact=scope.early_contact(hero,t,near,true)
+    local tx,ty=scope.experience.trap(run.escape_map,pos)
+    local sealed=0
     local ms=math.max(110,NPC.GetMoveSpeed(hero) or 300)
     local len=math.min(285,math.max(145,ms*0.68))
     local ux,uy=0,0
@@ -42163,6 +42170,13 @@ function scope.preempt_pack(hero,pos,units,t,hp,goal)
         local cost=(map and map[i] or 0)*92
         local dot=ax*ux+ay*uy
         local score=dot*(goal and 215 or 0)-(ax*sx+ay*sy)*43-cost
+        if urgent and impact and impact.ranks[i] then score=score+impact.ranks[i]*0.88 end
+        if tx then
+            local r2=(tx-ax*len)^2+(ty-ay*len)^2
+            if r2<490^2 and r2<tx*tx+ty*ty then
+                score=score-(285+35*caution)*(1-r2/490^2)
+            end
+        end
         if w.bad and t<w.bad.exp and math.cos(RING[w.bad.i]-RING[i])>0.70 then score=score-1600 end
         if w.order and t-w.order<0.33 and w.idx==i then score=score+90 end
         for _,u in ipairs(near) do
@@ -42174,22 +42188,27 @@ function scope.preempt_pack(hero,pos,units,t,hp,goal)
             local d=math.sqrt(tx*tx+ty*ty)
             score=score-math.max(0,(u.big and 450 or 340)-d)*(u.big and 2.0 or 1.15)
         end
-        if score+165>best and plates.grid_ok(x,y,pos.z) then
+        local blocked=score==-math.huge or cost>=3*92
+        if score+165>best then
+            local ok=plates.grid_ok(x,y,pos.z)
             local p=Vector(x,y,pos.z)
-            if breakout_safe(hero,pos,p,hull,t)
+            if ok and breakout_safe(hero,pos,p,hull,t)
                 and (not dd or dd.spell_clear(hero,pos,x,y)) then
                 local follow=Vector(x+ax*190,y+ay*190,pos.z)
                 local through=plates.grid_ok(follow.x,follow.y,pos.z) and plates.clear_line_wide(p,follow,20)
                 score=score+(through and 165 or -185)
+                if not through then blocked=true end
                 if score>best then best,chosen,idx=score,p,i end
-            end
+            elseif not ok then blocked=true end
         end
+        if blocked then sealed=sealed+1 end
     end
+    scope.experience.scene(t,count,sealed)
     -- When no route remains, yield to the normal breakout and attack logic.
     if not chosen then w.flee_since=nil;return false end
     if not w.flee_since or t-(w.last or t)>0.42 then w.flee_since=t end
     w.last=t
-    if t-w.flee_since>0.42 and t>=(w.defend_at or 0) and t>=(run.next_order or 0)
+    if not urgent and t-w.flee_since>0.42 and t>=(w.defend_at or 0) and t>=(run.next_order or 0)
         and (hp<0.7 or stuck) and (run._is_largo or (NPC.GetUnitName(hero) or ""):find("venomancer",1,true)) then
         w.defend_at=t+0.86
         if fight_step(hero,units,true,true,{kiting=true,trapped=true,no_dash=true,breakout=run._is_largo,
@@ -42205,11 +42224,17 @@ function scope.preempt_pack(hero,pos,units,t,hp,goal)
     run.last_move={pos=w.dest,sent_t=t,until_t=t+0.32,escape_order=true}
     run.swing,run.flee_lock,run.mv,run.largo_walk,run.spot=nil,nil,nil,nil,nil
     shared.kiting_until=t+0.22
-    if not redirected then scope.experience.direct("breakout",t,hp,pos,w.dest,7,#near) end
+    if not redirected then
+        scope.experience.direct("breakout",t,hp,pos,w.dest,sealed,count)
+        if impact then
+            impact.from_x,impact.from_y,impact.sent=pos.x,pos.y,t
+            impact.dest,impact.moving,impact.sealed=w.dest,true,nil
+        end
+    end
     set_task("breakout","pack")
     return true
 end
-function scope.early_contact(hero,t,snapshot)
+function scope.early_contact(hero,t,snapshot,forecast)
     if not snapshot or #snapshot==0 or not shared.dc_dodger_native_active
         or not run._dodger or run.minigame or run.in_airlock or run.in_vestibule or run.gate_protected
         or run.backstage_since or run.backstage_open or run.backstage_event or run.interaction or run.dialog
@@ -42246,7 +42271,7 @@ function scope.early_contact(hero,t,snapshot)
         end
     end
     if not attackers or fight.busy(hero) then return false end
-    return scope.contact_evade(hero,pos,attackers,near or {},t,NPC.IsRanged(hero),attack_point(hero),true)
+    return scope.contact_evade(hero,pos,attackers,near or {},t,NPC.IsRanged(hero),attack_point(hero),true,forecast)
 end
 function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	local ms=Enum.ModifierState
