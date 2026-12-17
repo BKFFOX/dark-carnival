@@ -1,5 +1,5 @@
 -- Dark Carnival Merged | manual updates only | format 1
-local DC_VERSION = "3.8.78"
+local DC_VERSION = "3.8.80"
 local factories = {}
 factories["achievements/dashboard"] = function()
 return function(scope)
@@ -4144,6 +4144,12 @@ end
 -- 0.45s enemy motion prediction, ready-skill cone prediction, and Sven/Lifestealer Enrage detection!
 -- Returns: enemies, blockers (nil if phased), close_melee_count, tether_anchor, pack_info, enraged_boss
 local enemy_snapshot
+local READY_SLAM={
+    npc_dota_giant_melee_clown="giant_clown_melee_smash",
+    npc_dota_giga_melee_clown="giga_clown_melee_smash",
+    npc_dota_giga_melee_frog="giga_frog_melee_smash",
+    npc_dota_dark_carnival_gaoler="dark_carnival_gaoler_melee_smash"
+}
 local function collect_enemies(hero, hpos, want_anchor, gt, reuse)
 	local t_now=gt or gt_now()
 	local prev=reuse and enemy_snapshot
@@ -4229,14 +4235,14 @@ local function collect_enemies(hero, hpos, want_anchor, gt, reuse)
 				local pred_y = p.y + math.max(-340, math.min(340, vy * 0.45))
 				local efx, efy = nil, nil
 				local ready_cone_r = 0
-				local giant=NPC.GetUnitName and NPC.GetUnitName(e)=="npc_dota_giant_melee_clown"
+				local giant=NPC.GetUnitName and READY_SLAM[NPC.GetUnitName(e)]
                 if giant or is_ch or is_heavy or is_enr then
 					efx, efy = ent_facing(e)
 				end
 				-- Predictive skill readiness: detect bosses/elites whose fast lethal cone/smash has CD <= 0.65s!
 				if giant and NPC.GetAbility and Ability and Ability.GetCooldown then
-                    local ab=NPC.GetAbility(e,"giant_clown_melee_smash")
-                    if ab and (Ability.GetCooldown(ab) or 99)<=0.85 then ready_cone_r=PREDICT_CONES.giant_clown_melee_smash end
+                    local ab=NPC.GetAbility(e,giant)
+                    if ab and (Ability.GetCooldown(ab) or 99)<=0.85 then ready_cone_r=PREDICT_CONES[giant] end
                 elseif is_heavy and NPC.GetAbilityByIndex and Ability and Ability.GetCooldown then
 					for slot = 0, 5 do
 						local ok_a, ab = pcall(NPC.GetAbilityByIndex, e, slot)
@@ -5111,6 +5117,7 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
                     v.start=nil -- cancelled
                 end
                 v.last,v.swing=t,swing
+                if u.focus then v.direct=u.focus==hero;v.focus_t=t elseif not v.focus_t or t-v.focus_t>0.15 then v.direct=false end
                 if v.start and t>=v.start+v.period then
                     v.start=swing and t or nil
                 end
@@ -5131,7 +5138,7 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
                     local len=sqrt(dx*dx+dy*dy)
                     if len>1 then own=max(0,(dx*x+dy*y)/max(1,dist)/len)*min(ms,len/0.30) end
                 end
-                local eta=gap==0 and 0 or gap/max(1,closing)
+                local eta=gap==0 and 0 or gap/max(1,closing+own)
                 local impact=eta+ap
                 if v.start then
                     local left=v.start+ap-t
@@ -5140,8 +5147,9 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
                 end
                 local advance=min(gap,closing*min(eta,0.65))
                 local scale=1-advance/max(1,dist)
-                local clearance=reach+28+own*lag
+                local clearance=reach+28+own*lag+(state.learning and v.direct and closing>0 and 12 or 0)
                 local spare=impact-lag-max(0,clearance-dist+advance)/ms-(state.lead or 0)
+                if state.learning and v.direct and (swing or closing>0) then spare=spare-0.06 end
                 if ranged and own>0 and gap<(own+closing)*(lag+0.20+(state.lead or 0))
                     and not v.start then urgent=true end
                 if spare<=0.13 or ((ranged or swing) and spare<=point+0.21 and (closing>0 or swing or gap==0)) then urgent=true end
@@ -5160,10 +5168,12 @@ function D.contact_plan(hero,pos,units,t,ms,hull,ranged,point,ring,allowed,state
     for i=1,12 do
         if not allowed or allowed[i] then
             local ux,uy=ring.cos[i],ring.sin[i]
-            local score=0
+            local turn=state.learning and NPC.GetTimeToFacePosition and min(0.25,face_time(hero,pos.x+ux*240,pos.y+uy*240,pos.z)) or 0
+            local score=-turn*45
             for j=1,n do
                 local r=threats[j]
-                local d=sqrt((r.x-ux*r.step)^2+(r.y-uy*r.step)^2)
+                local step=max(0,r.step-ms*turn)
+                local d=sqrt((r.x-ux*step)^2+(r.y-uy*step)^2)
                 local finish=sqrt((r.x-ux*240)^2+(r.y-uy*240)^2)
                 score=score+0.09*(finish-r.d)+min(80,d-r.r)-min(80,r.d-r.r)+0.4*min(100,finish-r.r)
                 if d<r.r-28 then score=score-600 end
@@ -6061,6 +6071,16 @@ local function find_best_escape(hero, hpos, def, q, filter_fn, ctx, spot_sz)
                         rank,strictly_safe=3,true
                         sc=sc+6500
                     end
+                end
+                if seg.smash_slack then
+                    sc=sc+math.min(0.26,math.max(-0.65,seg.smash_slack))*5200
+                    if wheels.dot and wheels.dot<0 and seg.smash_slack<0.24 then sc=sc+wheels.dot*1200 end
+                end
+                if seg.smash_hit then
+                    -- A stun can pin us inside a second hazard. Prefer a route that clears both.
+                    strictly_safe=false
+                    rank=math.min(rank,seg.outside_safe and 0 or seg.end_danger>0 and 1 or 2)
+                    sc=sc-3500
                 end
                 if rank > best_rank or (rank == best_rank and sc > best_sc) then
                 best_rank,best_sc=rank,sc
@@ -7506,7 +7526,7 @@ function D.tick(hero, ctx)
 					end
 					if (cseg.bounce_gap and cseg.bounce_gap<0) or (cseg.bounce_slack and cseg.bounce_slack<0)
 						or ((q.escape or D.commit.escape) and cseg.escape_gap and cseg.escape_gap<math.min(52,def.ms*0.10)) then replan=true end
-					if (cseg.pie_slack and cseg.pie_slack<0) or (cseg.blast_hit and not D.commit.corner) then replan=true end
+					if cseg.smash_hit or (cseg.pie_slack and cseg.pie_slack<0) or (cseg.blast_hit and not D.commit.corner) then replan=true end
 					if meteor(q.primary) and (cseg.meteor_late or (not D.commit.corner and
 					(D.commit.x-q.primary.x)^2+(D.commit.y-q.primary.y)^2 < ((q.primary.r or 275)+def.hull+26)^2)) then replan=true end
 				if not replan and D.commit.corner and q.count == 1 and q.primary == D.commit.hazard and cd > 22 then
@@ -10981,7 +11001,7 @@ function H.on_modifier_create(npc, mod, updating)
 		-- independent and actionable through the damage frame.
 		local id = "th:" .. tostring(Entity.GetIndex(npc)) .. ":" .. rule.pat
 		local impact = has_die and die_t or (t + 1.0)
-        if smash=="giant_clown_melee_smash" then
+        do
             local prior=active[id]
             if prior and prior.ability_name==smash and prior.t_hit>t and (prior.x-p.x)^2+(prior.y-p.y)^2<32^2 then
                 impact=math.min(impact,prior.t_hit)
@@ -12983,6 +13003,18 @@ function H.eval_segment(x0, y0, x1, y1, t0, ms, filter_fn, turn, wheels)
 				end
 				local spare
 				impact,at_end,exposure,spare = area_contact(h,x0,y0,dx,dy,t0,turn,walk,hull,lag)
+                if exposure and h.landing=="smash" then
+                    local due=(h.eta or h.t_hit or 0)-t0
+                    if due>0 and (not filter_fn or filter_fn(h,due)) then
+                        -- exposure includes the turn. Leave room for the first order and a server tick.
+                        local slack=due-exposure-lag-0.055
+                        seg.smash_slack=math.min(seg.smash_slack or math.huge,slack)
+                        if slack<0 then
+                            impact,at_end=due,false
+                            seg.imminent_mid=true
+                        end
+                    end
+                end
 				if spare and (not filter_fn or filter_fn(h,h.t_hit-t0)) then
 					seg.blast_slack=math.min(seg.blast_slack or math.huge,spare)
 				end
@@ -13089,6 +13121,7 @@ function H.eval_segment(x0, y0, x1, y1, t0, ms, filter_fn, turn, wheels)
 			        seg.route_loss = (seg.route_loss or 0) + damage
 			    end
 				if h.landing then seg.landing = true end
+                if h.landing=="smash" then seg.smash_hit=true end
 				if h.nether_pre then seg.blast_hit = true end
 				if h.bounce then seg.bounce = true end
 				if h.guarded then seg.guarded = true end
@@ -30869,7 +30902,7 @@ end
 -- Read exact slotted affix internal names & real server socket counts per item entity from `m_hAffixManager`.
 -- Returns: by_item[item_ent_idx][sock_idx] = affix_name, slotted_set[affix_ent_idx] = true, sock_counts[item_ent_idx] = n_sockets
 -- ids[item_ent_idx][sock_idx] is the actual affix entity even when its name is unavailable.
-function M.read_affix_manager(gm_ent)
+function M.read_affix_manager(gm_ent,owned)
 	local by_item, slotted, sock_counts, ids = {}, {}, {}, {}
 	if not (gm_ent and Entity and Entity.GetField and Entities and Entities.Contains and Entities.Contains(gm_ent)) then
 		return by_item, slotted, sock_counts, ids
@@ -30888,8 +30921,8 @@ function M.read_affix_manager(gm_ent)
 				it_idx = ih & 0x3fff
 			end
 			local base = it_prefix .. ".m_vecSocketState"
-			local n_sk = tonumber(Entity.GetField(mgr, base)) or 0
-			if it_idx and it_idx > 0 then
+			local n_sk = (not owned or owned[it_idx]) and (tonumber(Entity.GetField(mgr, base)) or 0) or 0
+			if it_idx and it_idx > 0 and (not owned or owned[it_idx]) then
 				sock_counts[it_idx] = n_sk
 			end
 			for jj = 0, math.min(n_sk - 1, 6) do
@@ -36250,6 +36283,116 @@ function plates.wait_lane(pos,exit,left,travel,pressure)
     return Vector(exit.x+dx*1430-dy*offset,exit.y+dy*1430+dx*offset,pos.z)
 end
 
+-- Small optional detours on timed waves. Re-evaluate the return leg and threats before every order.
+function plates.supply_budget(pos,dest,hold,speed,left,travel,action,buffer)
+    local walk=(dest-pos):Length2D()
+    local back=(dest-hold):Length2D()
+    local direct=(pos-hold):Length2D()
+    local extra=math.max(0,walk+back-direct)
+    return left>travel+buffer+action+1.35*extra/speed and extra<=math.min(1080,speed*(left-travel-buffer)*0.70)
+end
+
+function plates.supply_clear(hero,pos,p,units,t,speed)
+    if math.abs(p.z-pos.z)>100 or not plates.clear_line_wide(pos,p,22)
+        or not plates.loot_route(hero,pos,p,"hp",t) or spot.point_hazard(p.x,p.y,t)>0.25 then return false end
+    if run._dodger and (not run._dodger.spell_clear(hero,pos,p.x,p.y) or not run._dodger.spell_clear(hero,pos,p.x,p.y,0.65)) then return false end
+    local x,y=p.x-pos.x,p.y-pos.y
+    local len2=math.max(1,x*x+y*y)
+    local dt=math.min(0.9,math.sqrt(len2)/speed+0.25)
+    for _,u in ipairs(units) do
+        if not (u.decoy or u.visible==false) then
+            local dx,dy=u.x-pos.x,u.y-pos.y
+            local r=(u.big or u.elite) and 690 or math.max(355,(u.reach or 0)+96)
+            for k=0,1 do
+                local a,b=dx+(u.vx or 0)*dt*k,dy+(u.vy or 0)*dt*k
+                local f=math.max(0,math.min(1,(a*x+b*y)/len2))
+                if (a-x*f)^2+(b-y*f)^2<r*r then return false end
+            end
+        end
+    end
+    return true
+end
+
+function plates.supply_step(hero,pos,units,t,hold,left,speed,travel,buffer)
+    if left<=travel+buffer+0.65 or run.guard_zone or run.swing or run.dialog or run.interaction or run.in_airlock
+        or run.backstage_since or run.backstage_event or run.backstage_open or spot.active or shared.dc_spotlight_active
+        or shared.dc_dodger_pending or t<(shared.dodge_until or 0) or t<(shared.kiting_until or 0)
+        or (run.hit_at and t>=run.hit_at and t-run.hit_at<1.1) or #units>7 then return false end
+    local s=run.supply
+    if not s or s.stage~=run.stage_start_at or s.room~=run.encounter or s.hero~=hero or t<s.t then
+        s={stage=run.stage_start_at,room=run.encounter,hero=hero,t=t}
+        run.supply=s
+    end
+    if s.next and t<s.next and not s.crate and not s.drop then return false end
+    if not s.need_at or t>=s.need_at then
+        s.need_at=t+0.45
+        local hp,mp=hp_frac(hero),plates.mana_frac(hero)
+        for _,ally in ipairs(fight.heroes()) do
+            if ally~=hero and Entity.IsAlive(ally) and not Entity.IsDormant(ally) and Entity.IsSameTeam(ally,hero)
+                and not NPC.IsIllusion(ally) and (Entity.GetAbsOrigin(ally)-pos):Length2D()<2200 then
+                hp=math.min(hp,hp_frac(ally))
+                mp=math.min(mp,plates.mana_frac(ally))
+            end
+        end
+        s.hp,s.mp=hp<0.90,mp<0.83
+    end
+    if not (s.hp or s.mp) then s.drop,s.crate=nil,nil;return false end
+    if s.crate and (not Entity.IsEntity(s.crate) or not Entity.IsAlive(s.crate) or Entity.IsDormant(s.crate)) then
+        s.crate,s.next,s.follow=nil,nil,t+1.0
+        run.next_pickup_scan=t
+    end
+    if s.drop and (not Entities.Contains(s.drop) or t>s.until_t) then s.drop=nil end
+    if not s.next or t>=s.next then
+        s.next=t+(s.follow and t<s.follow and 0.19 or 0.38)
+        local e,info=nearest_pickup(hero,590,{safe_only=true,fast=true,resources=true,include_physical=true,
+            hp_thresh=s.hp and 1.01 or 0,mp_thresh=s.mp and 1.01 or 0})
+        if e and info and s.drop~=e then s.drop,s.info,s.until_t=e,info,t+2.6 end
+        if not s.drop and not s.crate and left>travel+buffer+1.45 then
+            local best,cost
+            for _,n in ipairs(fight.world()) do
+                local name=NPC.GetUnitName(n)
+                if (name=="npc_dota_crate" or name=="npc_dota_vase") and not (s.skip==n and t<s.retry)
+                    and Entity.IsAlive(n) and not Entity.IsDormant(n) and NPC.IsVisible(n)
+                    and not Entity.IsSameTeam(hero,n) and not NPC.HasState(n,Enum.ModifierState.MODIFIER_STATE_INVULNERABLE) then
+                    local p=Entity.GetAbsOrigin(n)
+                    local d=(p-pos):Length2D()
+                    if d<630 then
+                        local kind=plates.classify_pickup(n)
+                        local known=kind=="hp" or kind=="mana"
+                        local priority=d+0.38*((p-hold):Length2D()-(pos-hold):Length2D())+(known and 0 or 160)
+                        if ((kind=="hp" and s.hp) or (kind=="mana" and s.mp) or (not known and kind~="hazard"))
+                            and (not cost or priority<cost) and plates.supply_budget(pos,p,hold,speed,left,travel,1.45,buffer)
+                            and plates.supply_clear(hero,pos,p,units,t,speed) then best,cost=n,priority end
+                    end
+                end
+            end
+            if best then s.crate,s.start=best,t end
+        end
+    end
+    if not s.drop and not s.crate then return false end
+    if fight.busy(hero) or hero_restricted(hero) or carrying_crystal(hero) or fight.ship_pending(hero,TAG) then return false end
+    if s.drop then
+        local info=s.info
+        if ((info.kind=="hp" and s.hp) or (info.kind=="mana" and s.mp))
+            and plates.supply_budget(pos,info.pos,hold,speed,left,travel,0.48,buffer)
+            and plates.supply_clear(hero,pos,info.pos,units,t,speed)
+            and plates.approach_pickup(hero,s.drop,info,2.4) then return true end
+        s.drop=nil
+    end
+    if s.crate then
+        local p=Entity.GetAbsOrigin(s.crate)
+        local point=math.max(0.18,NPC.GetAttackAnimPoint(hero) or 0.35)
+        local cost=point+0.75
+        if NPC.IsRanged(hero) then cost=cost+(p-pos):Length2D()/850 end
+        if t-s.start>2.7 or not plates.supply_budget(pos,p,hold,speed,left,travel,cost,buffer)
+            or not plates.supply_clear(hero,pos,p,units,t,speed) or not NPC.IsVisible(s.crate) then
+            s.skip,s.retry,s.crate=s.crate,t+3.0,nil
+            return false
+        end
+        if attack_once(hero,s.crate) then set_task("pickup","crate");return true end
+    end
+    return false
+end
 function plates.round_priority()
     local p=run.round_plan
     return run.utility and ui.objectives:Get() and (backstage_open() or
@@ -36287,7 +36430,9 @@ end
 -- Keep a short intercept alive across the usual 170-unit return threshold.
 -- Release control to the normal return route as soon as the time budget runs out.
 function plates.defend_exit(hero,units,hold,left,distance,speed,pull,open)
-	if open or #units==0 or distance>360 or pull<1.15 then return false end
+	local room=run.utility and left>2.5 and hp_frac(hero)>=0.62 and #units<=6 and not run.guard_zone
+        and not (run.revived and now()-run.revived<18)
+    if open or #units==0 or distance>(room and 500 or 360) or pull<(room and 0.72 or 1.15) then return false end
 	if distance>170 and left<=1.3+1.25*distance/speed then return false end
 	return combat_step(hero,units,nil,pull,hold,nil,false,left)
 end
@@ -36853,6 +36998,8 @@ local function stage_step(hero)
 			local flood = flood_raw or (run.exit_commit_until ~= nil)
             if run.utility then
                 local advance=plates.round_update(t_fl,eff_d,left,travel,in_danger)
+                if not (returning or in_danger or unsafe_loot or open or bend or run.survive_boss) and ui.fight:Get()
+                    and cw<=1.5 and plates.supply_step(hero,pos,units,t_fl,hold,left,speed,travel,corridor and 5 or 2.45) then return true end
                 local away=plates.wait_lane(pos,exit,left,travel,overwhelmed or cw>=4)
                 if away then
                     if scope.gate_escape(hero,pos,units,t_fl,away,hp_now,true) then return true end
@@ -37279,7 +37426,7 @@ local function stage_step(hero)
 			if drop and plates.approach_pickup(hero, drop, dinfo, 3.0) then
 				return true
 			end
-			if need_res and ext.can_break_crate(hero,is_boss_stage) then
+			if need_res and not (run.utility and hold_left) and ext.can_break_crate(hero,is_boss_stage) then
 				local crate = nearest_npc(hero, function(name) return name == "npc_dota_crate" or name == "npc_dota_vase" end, 620)
 				if crate then
 					set_task("pickup")
@@ -37509,8 +37656,8 @@ local function stage_step(hero)
 						end
 					end
 					local crate_r = need_r2 and 900 or 360
-					local far_crate = nearest_npc(hero, function(name) return name == "npc_dota_crate" or name == "npc_dota_vase" end, crate_r)
-					if far_crate and ext.can_break_crate(hero,is_boss_stage) and (Entity.GetAbsOrigin(far_crate) - hold):Length2D() <= (hunt_reach or 2200) then
+					local far_crate = not (run.utility and hold_left) and nearest_npc(hero, function(name) return name == "npc_dota_crate" or name == "npc_dota_vase" end, crate_r)
+					if far_crate and not (run.utility and hold_left) and ext.can_break_crate(hero,is_boss_stage) and (Entity.GetAbsOrigin(far_crate) - hold):Length2D() <= (hunt_reach or 2200) then
 						set_task("pickup")
 						if attack_once(hero,far_crate) then return true end
 					end
@@ -38583,11 +38730,13 @@ local function selfplay_on_update_body()
 	end
 	if t < run.next_think then return end
 	-- Adaptive combat tick: 20 Hz (0.05s) when enemies are within 1200u or on a boss, 10 Hz (0.10s) out of combat
-	local in_combat_tick = false
+	local in_combat_tick,contact_snapshot=false,nil
 	if not run.in_airlock and Entity.IsAlive(hero) then
-		if spot.boss ~= nil or wants("DefeatBoss")
-			or #fight.enemies(hero, Entity.GetAbsOrigin(hero), 1200) > 0 then
-			in_combat_tick = true
+		if spot.boss ~= nil or wants("DefeatBoss") then
+			in_combat_tick=true
+		else
+			contact_snapshot=fight.enemies(hero,Entity.GetAbsOrigin(hero),1200)
+			in_combat_tick=#contact_snapshot>0
 		end
 	end
 	run.next_think = t + (in_combat_tick and 0.05 or 0.10)
@@ -38644,6 +38793,7 @@ local function selfplay_on_update_body()
 			log("objectives", key)
 		end
 	end
+	if not book_lock and ui.fight:Get() and contact_snapshot and scope.early_contact(hero,t,contact_snapshot) then return end
 	if book_lock or t < run.next_order then return end
 	-- An ally can need a dispel even with no enemy in Legion's attack radius.
 	if run._is_largo and not in_combat_tick and ui.fight:Get() and not fight.largo_between_rounds(run)
@@ -39479,6 +39629,7 @@ local function size_up(units, hero)
 			local uhp = u.hp or Entity.GetHealth(npc) or 0
 			local htk = (uhp > 0) and (uhp / hero_hit) or 1
 			u.hits_to_kill = htk
+			u.raw_hit=dmg
 			if not u.hero and not u.big then
 				if htk <= 1.6 then w = w * 0.38
 				elseif htk <= 2.2 then w = w * 0.55
@@ -41585,7 +41736,7 @@ end
 
 -- Remember several real failures at the same place. A single rejected
 -- bearing allowed two adjacent lanes to trade places on every retry.
-function scope.contact_evade(hero,pos,units,near,t,ranged,point)
+function scope.contact_evade(hero,pos,units,near,t,ranged,point,early)
     local dd=run._dodger
     local c=run.contact
     if not c or hero~=c.hero or c.room~=run.encounter or t<c.t or t-c.t>0.6 then
@@ -41612,7 +41763,7 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
         end
         c.lead=c.learning.contact_lead(c.group)
     end
-    local urgent=dd.contact_plan(hero,pos,units,t,ms,hull,ranged,point,RING,run.utility and run.utility.open,c)
+    local urgent=dd.contact_plan(hero,pos,units,t,ms,hull,ranged,point,RING,not early and run.utility and run.utility.open or nil,c)
     local function clear(dest)
         return plates.grid_ok(dest.x,dest.y,pos.z) and breakout_lane(pos,dest,near,hull,false)
             and breakout_safe(hero,pos,dest,hull,t)
@@ -41625,7 +41776,7 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
     end
     if not urgent then return false end
     local stalls=blocked_exits(hero,pos,t)
-    local cost=run.utility and run.utility.map_cost
+    local cost=not early and run.utility and run.utility.map_cost
     if stalls or cost then
         for i=1,12 do
             if failed_bearing(stalls,RING[i],t) then c.ranks[i]=-math.huge
@@ -41639,7 +41790,8 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
         end
         if not k then break end
         c.ranks[k]=-math.huge
-        for len=240,120,-120 do
+        for step=1,3 do
+            local len=step==1 and 240 or step==2 and 120 or 76
             local dest=Vector(pos.x+RING.cos[k]*len,pos.y+RING.sin[k]*len,pos.z)
             if clear(dest) then
                 if c.dest and t-c.sent<0.19 and run.last_move and run.last_move.pos==c.dest
@@ -41652,6 +41804,7 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
                 if run.utility and not redirected then
                     scope.experience.direct("kite",t,scope.hp_frac(hero),pos,actual or dest,nil,#near)
                 end
+                c.from_x,c.from_y,c.sealed=pos.x,pos.y,nil
                 c.dest,c.sent,c.moving=actual or dest,t,true
                 run.last_move={pos=c.dest,attack=false,sent_t=t,until_t=t+0.32,escape_order=true}
                 run.swing,run.flee_lock,run.mv,run.spot,run.breakout=nil,nil,nil,nil,nil
@@ -41666,9 +41819,51 @@ function scope.contact_evade(hero,pos,units,near,t,ranged,point)
             end
         end
     end
+    c.sealed=t
     return false
 end
 
+-- Ordinary attacks can land during move/attack cooldowns, well before combat_step.
+-- Reuse the current enemy snapshot without rebuilding the world or rescoring the entire pack.
+function scope.early_contact(hero,t,snapshot)
+    if not snapshot or #snapshot==0 or not shared.dc_dodger_native_active
+        or not run._dodger or run.minigame or run.in_airlock or run.in_vestibule or run.gate_protected
+        or run.backstage_since or run.backstage_open or run.backstage_event or run.interaction or run.dialog
+        or run.guard_zone or run.was_dead or fight.brawl or spot.active or shared.dc_spotlight_active
+        or shared.dc_dodger_pending or t<(shared.dodge_until or 0) then return false end
+    local pos=Entity.GetAbsOrigin(hero)
+    if not pos or NPC.IsStunned(hero) or (NPC.IsChannellingAbility and NPC.IsChannellingAbility(hero)) then return false end
+    local ms=Enum.ModifierState
+    if (ms.MODIFIER_STATE_ROOTED and NPC.HasState(hero,ms.MODIFIER_STATE_ROOTED))
+        or (ms.MODIFIER_STATE_TETHERED and NPC.HasState(hero,ms.MODIFIER_STATE_TETHERED))
+        or (ms.MODIFIER_STATE_INVULNERABLE and NPC.HasState(hero,ms.MODIFIER_STATE_INVULNERABLE))
+        or NPC.HasModifier(hero,"modifier_tidehunter_dead_in_the_water") then return false end
+    local near,attackers
+    for _,u in ipairs(snapshot) do
+        if u.visible~=false and u.npc and not (u.decoy or u.prio_destroy or u.attack_only) then
+            local x,y=u.x-pos.x,u.y-pos.y
+            local d2=x*x+y*y
+            if d2<530^2 then
+                if d2<(350+(u.hull or 24))^2 then
+                    near=near or {};near[#near+1]=u
+                end
+                local focus=NPC.GetAttackTarget and NPC.GetAttackTarget(u.npc)
+                local swing=NPC.IsAttacking(u.npc)
+                if (focus==hero or (not focus and swing and d2<255^2))
+                    and not NPC.IsRanged(u.npc) and not (u.big and spot.is_stage_boss(u.npc,u.name)) then
+                    local r=NPC.GetAttackRange(u.npc) or 0
+                    if r>0 and r<320 and d2<(r+240+(u.hull or 24))^2 then
+                        attackers=attackers or {}
+                        attackers[#attackers+1]={npc=u.npc,x=u.x,y=u.y,hull=u.hull,melee_range=r,
+                            vx=u.vx,vy=u.vy,closing=focus==hero and NPC.IsRunning(u.npc),on_me=true,focus=focus}
+                    end
+                end
+            end
+        end
+    end
+    if not attackers or fight.busy(hero) then return false end
+    return scope.contact_evade(hero,pos,attackers,near or {},t,NPC.IsRanged(hero),attack_point(hero),true)
+end
 function scope.breakout_step(hero,pos,near,t,goal,hp,shut_count)
 	local ms=Enum.ModifierState
 	local phased=(ms.MODIFIER_STATE_NO_UNIT_COLLISION and NPC.HasState(hero,ms.MODIFIER_STATE_NO_UNIT_COLLISION))
@@ -42126,7 +42321,12 @@ end
 
 -- Intercept the front of the wave, not a distant team focus. Budget a hit
 -- and a return to the waiting spot, including turns and a coarse HUD timer.
-local function door_intercept(hero,pos,anchor,units,left,point,t)
+local function door_intercept(hero,pos,anchor,units,left,point,t,ranged)
+    local adaptive=run.utility and not run.in_airlock and not run.minigame and not run.backstage_open
+        and not run.backstage_event and not run.backstage_since and not run.survive_boss and not run.guard_zone
+        and (not run.hit_at or t-run.hit_at>1.3) and hp_frac(hero)>=0.62 and #units<=6
+        and not (run.revived and t-run.revived<18)
+    if ranged and not adaptive then return end
 	local speed=math.max(1,NPC.GetMoveSpeed(hero))
 	local reach=NPC.GetAttackRange(hero)+(NPC.GetAttackRangeBonus(hero) or 0)
 	local best,step,cost
@@ -42134,12 +42334,27 @@ local function door_intercept(hero,pos,anchor,units,left,point,t)
 		local dx,dy=u.x-pos.x,u.y-pos.y
 		local d=math.sqrt(dx*dx+dy*dy)
 		local walk=d-math.max(60,reach+(u.hull or 24)-16)
-		if walk>0 and walk<=300 and u.los_me and u.npc and u.visible~=false and not u.decoy
+		if walk>0 and walk<=(adaptive and math.min(490,90+65*(left-2)) or 300) and u.los_me and u.npc and u.visible~=false and not u.decoy
 			and (u.hp or 0)>0 and Entity.IsAlive(u.npc) and not Entity.IsDormant(u.npc) then
 			local p=Vector(pos.x+dx*walk/d,pos.y+dy*walk/d,pos.z)
 			local back=(p-anchor):Length2D()
-			local score=walk+0.25*back
-			if back<=320 and (not cost or score<cost) and left>1.3+point+(walk+1.25*back)/speed
+			local blows=math.max(1,math.min(4,math.ceil(u.hits_to_kill or 2)))
+			local score=walk+0.25*back+(adaptive and 95*(blows-1) or 0)
+			local extra=adaptive and (face_time(hero,u.npc)+math.min(0.7,(blows-1)*0.20)) or 0
+			local safe=true
+			if adaptive then
+				for _,other in ipairs(units) do
+					if not other.decoy and other.visible~=false and (other~=u or ranged) then
+						local dt=math.min(0.8,walk/speed+point)
+						local a,b=other.x+(other.vx or 0)*dt-p.x,other.y+(other.vy or 0)*dt-p.y
+						local radius=other.ranged and 235 or math.max(300,(other.melee_range or 150)+120)
+						if a*a+b*b<radius*radius then safe=false;break end
+					end
+				end
+				if safe and run._dodger then safe=run._dodger.spell_clear(hero,pos,p.x,p.y) and run._dodger.spell_clear(hero,pos,p.x,p.y,point+0.22) end
+			end
+			if safe and back<=(adaptive and 500 or 320) and (not cost or score<cost)
+				and left>1.3+point+extra+(walk+1.25*back)/speed
 				and clear_line(p,anchor) and spot.point_hazard(p.x,p.y,t)<0.8
 				and spot.point_hazard((pos.x+p.x)/2,(pos.y+p.y)/2,t)<0.8
 				and breakout_safe(hero,pos,p,NPC.GetHullRadius(hero) or 24,t) then
@@ -42956,7 +43171,7 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 	    or (press>=3 and blocked>=8 and (ranged or hp<0.75 or press>=4))
 	    or (run.style_auto and blocked>=6 and (press>=3 or walls>=2) and (ranged or hp<0.70 or stuck_bodies)))
 	if boxed or (run.style_auto and press>=2 and blocked>=5) then spot.crowded(hero,t) end
-	if not (exit_rush or door_left or run.guard_zone or is_tethered or is_rooted or fight.brawl or run.minigame
+	if not (exit_rush or (door_left and door_left<1.4) or run.guard_zone or is_tethered or is_rooted or fight.brawl or run.minigame
         or run.in_airlock or spot.active or shared.dc_spotlight_active or shared.dc_dodger_pending)
         and shared.dc_dodger_native_active and run._dodger and t>=(shared.dodge_until or 0)
         and not NPC.IsStunned(hero) and not fight.busy(hero)
@@ -43997,9 +44212,9 @@ function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush, doo
 		or evade or pinched or NPC.IsStunned(hero)) and t>=(shared.dodge_until or 0)
 		and hp>=0.40 and spot.point_hazard(hx,hy,t)<0.8 then
 		if ready and target and door_left>point+face_time(hero,target.npc)+0.25 then return shoot() end
-		if not target and not ranged and not trapped and hp>=0.48 and door_left>2
+		if not target and (not ranged or run.utility) and not is_rooted and not trapped and hp>=0.48 and door_left>2
 			and not fight.ship_pending(hero,TAG) and t>=(shared.kiting_until or 0) then
-			local enemy,step=door_intercept(hero,pos,anchor,units,door_left,point,t)
+			local enemy,step=door_intercept(hero,pos,anchor,units,door_left,point,t,ranged)
 			if step then
 				run.focus=enemy.npc
 				think_log("MOVE","door_intercept",string.format("Перехват у двери: шаг %.0f, до открытия %.1f с",(step-pos):Length2D(),door_left),0.8)
@@ -46003,6 +46218,9 @@ local function on_event(name, data)
 	local pid_ok = my_pid == nil or (data.player_id == nil or data.player_id == my_pid)
 	local mine = hero and pid_ok and (data.entindex_hero == nil or data.entindex_hero == Entity.GetIndex(hero))
 	log("event", name, data.notification_type or data.event_npc_name or "")
+    if mine and name=="on_affix_socket_changed" and scope.experience and scope.experience.gear then
+        scope.experience.gear.changed(hero,now())
+    end
 	if name == "dark_carnival_show_airlock_arrow" or name == "dark_carnival_hide_airlock_arrow" then
 		local pid,idx = tonumber(data.player_id),tonumber(data.entindex_hero)
 		if pid and pid>=0 and my_pid and pid~=my_pid then return end
@@ -57122,6 +57340,24 @@ return function(scope)
                     n=n+1
                     assert(n<=16 and type(k)=="string" and #k<=96 and type(v)=="number" and v>=0 and v<=4 and v%1==0)
                 end
+                local function valid_row(v)
+                    if type(v)~="table" or type(v.key)~="string" or #v.key~=8 or not v.key:match("^%x+$")
+                        or type(v.adjust)~="table" or #v.adjust~=4 then return false end
+                    for _,k in ipairs({"hits","deaths","decisions","lead","melee"}) do
+                        local n=v[k]
+                        if type(n)~="number" or n<0 or n>999999999 or n%1~=0 then return false end
+                    end
+                    for i=1,4 do
+                        local n=v.adjust[i]
+                        if type(n)~="number" or math.abs(n)>200 or n%1~=0 then return false end
+                    end
+                    return v.lead<=75
+                end
+                if type(r.builds)~="table" or #r.builds>6 then r.builds=nil
+                else
+                    for _,v in ipairs(r.builds) do if not valid_row(v) then r.builds=nil;break end end
+                end
+                if type(r.contact)~="table" then r.contact=nil end
                 local function validate_death(d)
                     if not d then return end
                     assert(type(d)=="table")
@@ -57289,6 +57525,215 @@ return function(scope)
         local ok,s=pcall(fn,entity)
         if ok and type(s)=="string" and #s<=96 and s:match("^[%w_]+$") then return s end
     end
+    -- One rolling equipment snapshot per hero, six small sets of learned corrections.
+    -- No UI queries or writes on a frame. Split entity reads across updates.
+    local G={}
+    E.gear=G
+    local function number(fn,...)
+        if not fn then return nil end
+        local ok,v=pcall(fn,...)
+        if ok and type(v)=="number" and v==v and math.abs(v)<1e7 then return floor(v*100+0.5)/100 end
+    end
+    local function describe(ab,name,slot)
+        local level=number(Ability.GetLevel,ab) or 0
+        local cd=number(Ability.GetCooldownLength,ab)
+        local range=number(Ability.GetCastRange,ab)
+        local cost=number(Ability.GetManaCost,ab)
+        local point=number(Ability.GetCastPoint,ab,false)
+        local radius=number(Ability.GetLevelSpecialValueFor,ab,"radius",-1)
+        local damage=number(Ability.GetLevelSpecialValueFor,ab,"damage",-1)
+        return {name=name,slot=slot,level=level,range=range and range>0 and range or nil,
+            cooldown=cd and cd>0 and cd or nil,mana=cost and cost>0 and cost or nil,
+            cast=point and point>0 and point or nil,radius=radius and radius>0 and radius or nil,
+            damage=damage and damage>0 and damage or nil}
+    end
+    local function inventory(hero,j)
+        local s=j.snapshot
+        local relics={}
+        local function relic(n)
+            if n and not relics[n] then
+                relics[n]=true;s.souvenirs[#s.souvenirs+1]=n
+            end
+        end
+        for slot=0,16 do
+            if slot<6 or slot==16 then
+                local it=NPC.GetItemByIndex(hero,slot)
+                local name=safe_name(Ability.GetName,it)
+                if name then
+                    local item=describe(it,name:gsub("^item_",""),slot)
+                    s.items[#s.items+1]=item
+                    local id=number(Entity.GetIndex,it)
+                    if id then j.owned[id]=item end
+                    relic(name:match("^item_dark_carnival_relic_(.+)$"))
+                end
+            end
+        end
+        for _,m in ipairs(NPC.GetModifiers and NPC.GetModifiers(hero) or {}) do
+            local n=safe_name(Modifier.GetName,m)
+            if n then
+                relic(n:match("^modifier_item_dark_carnival_relic_(.+)$") or n:match("^modifier_dark_carnival_relic_(.+)$"))
+            end
+        end
+        table.sort(s.souvenirs)
+        s.scepter=not not (scope.fight and scope.fight.has_scepter and scope.fight.has_scepter(hero))
+        s.shard=not not ((NPC.HasShard and NPC.HasShard(hero)) or NPC.HasModifier(hero,"modifier_item_aghanims_shard")
+            or NPC.HasModifier(hero,"modifier_item_aghanims_shard_consumed"))
+    end
+    local function sockets(j)
+        local gm=run.gamemode
+        if not gm or not next(j.owned) then return end
+        local lib=scope.use("assets.dc_augments")
+        if not lib or not lib.read_affix_manager then return end
+        local board,_,counts,ids=lib.read_affix_manager(gm,j.owned)
+        for id,item in pairs(j.owned) do
+            if counts[id] then
+                item.sockets=min(7,counts[id])
+                for i=0,item.sockets-1 do
+                    local name=board[id] and board[id][i]
+                    local ref=ids[id] and ids[id][i]
+                    if name or ref then
+                        item.affixes=item.affixes or {}
+                        local n=type(name)=="string" and name:sub(1,96):gsub("^item_dark_carnival_affix_","") or "unknown"
+                        local e=ref and Entity.Get and Entity.Get(ref)
+                        local lv=e and number(Ability.GetLevel,e)
+                        item.affixes[#item.affixes+1]={index=i,name=n,level=lv or nil}
+                    end
+                end
+            end
+        end
+    end
+    local function stats(hero)
+        local base=number(NPC.GetMinDamage,hero)
+        local range=number(NPC.GetAttackRange,hero)
+        return {hp=number(Entity.GetMaxHealth,hero),speed=number(NPC.GetMoveSpeed,hero),
+            armor=number(NPC.GetPhysicalArmorValue,hero,false),magic_resist=number(NPC.GetMagicalArmorValue,hero),mana=number(NPC.GetMaxMana,hero),
+            damage=number(NPC.GetTrueDamage,hero),regen=number(NPC.GetHealthRegen,hero),
+            attack_range=range and range+(number(NPC.GetAttackRangeBonus,hero) or 0),
+            damage_min=base and base+(number(NPC.GetBonusDamage,hero) or 0),
+            attack_point=number(NPC.GetAttackAnimPoint,hero),attack_interval=number(NPC.GetSecondsPerAttack,hero,false),
+            cast_bonus=number(NPC.GetCastRangeBonus,hero)}
+    end
+    local function fingerprint(s)
+        -- Hash only stable identities. Transient buffs, HP and cooldown timers must not split a build.
+        local v=s.scepter and 3 or 1
+        if s.shard then v=v+5 end
+        local function add(name,n)
+            for i=1,#name do v=(v*131+name:byte(i))%2147483647 end
+            v=(v*131+math.floor(n or 0)+1)%2147483647
+        end
+        for _,a in ipairs(s.skills) do add(a.name,a.level) end
+        local items={}
+        for i,a in ipairs(s.items) do
+            local k=a.name..":"..tostring(a.level)
+            for _,aff in ipairs(a.affixes or {}) do
+                k=k.."/"..aff.name..":"..(aff.level or 0)
+            end
+            items[i]=k
+        end
+        -- Quick-slot order does not change item effects.
+        table.sort(items)
+        for _,k in ipairs(items) do add(k,0) end
+        for _,name in ipairs(s.souvenirs) do add(name,0) end
+        return string.format("%08x",v)
+    end
+    local function bind(s)
+        local key=fingerprint(s)
+        if G.current and G.current.key==key then
+            report.loadout,G.snapshot=s,s
+            return
+        end
+        local rows=report.builds or {}
+        local row
+        for i,v in ipairs(rows) do
+            if v.key==key then row=table.remove(rows,i);break end
+        end
+        if not row then row={key=key,decisions=0,hits=0,deaths=0,adjust={0,0,0,0},melee=0,lead=0} end
+        table.insert(rows,1,row)
+        rows[7]=nil
+        s.key=key
+        G.current,G.snapshot=row,s
+        report.builds,report.loadout=rows,s
+        change()
+    end
+    local function scan(hero,t)
+        local j=G.job
+        if not j then
+            j={hero=hero,slot=0,owned={},snapshot={items={},skills={},souvenirs={}}}
+            G.job=j
+            inventory(hero,j)
+        elseif j.slot<24 then
+            for i=j.slot,j.slot+2 do
+                local ab=NPC.GetAbilityByIndex(hero,i)
+                local name=safe_name(Ability.GetName,ab)
+                if name and not name:match("^special_bonus") and not name:match("^dark_carnival_interact") and not name:match("^generic_hidden")
+                    and not name:match("^attribute_bonus") and #j.snapshot.skills<10 then
+                    local a=describe(ab,name,i)
+                    if a.level>0 then j.snapshot.skills[#j.snapshot.skills+1]=a end
+                end
+            end
+            j.slot=j.slot+3
+        elseif j.slot==24 then
+            sockets(j);j.slot=25
+        else
+            local s=j.snapshot
+            local count=0
+            for k=0,6 do
+                local slot=k==6 and 16 or k
+                local cur=NPC.GetItemByIndex(hero,slot)
+                if cur then
+                    local found=j.owned[number(Entity.GetIndex,cur)]
+                    if not found or found.slot~=slot then G.job=nil;G.next=t+0.3;return end
+                    count=count+1
+                end
+            end
+            if count~=#s.items then G.job=nil;G.next=t+0.3;return end
+            s.stats=stats(hero)
+            G.job=nil
+            if #s.skills>0 or #s.items>0 or #s.souvenirs>0 then bind(s) end
+            G.next=t+5
+        end
+    end
+    function G.changed(hero,t)
+        if not alive or actor~=hero or not readable or not t then return end
+        -- Coalesce repeated events while the server is moving an affix or combining items.
+        G.job,G.snapshot,G.current=nil,nil,nil
+        G.next=t+0.18
+    end
+    function G.poll(hero,t)
+        if not readable or not alive or actor~=hero or not report or not NPC.GetItemByIndex or not NPC.GetAbilityByIndex
+            or not hero_id or (G.next and t<G.next) then return end
+        G.next=t+0.045
+        local ok,why=pcall(scan,hero,t)
+        if not ok then
+            G.job=nil;G.next=t+6
+            if not G.warned and run._ui_debug then scope.log("AI: equipment readings unavailable",tostring(why):sub(1,145)); G.warned=true end
+        end
+    end
+    function G.reward(r,reward,weight)
+        local v=r.build
+        if not v then return end
+        local old=v.adjust[r.action]
+        v.adjust[r.action]=floor(max(-200,min(200,old+(reward*380-old)*0.12*weight))+0.5)
+        v.decisions=min(999999999,v.decisions+1)
+        change()
+    end
+    function G.bias(action)
+        local v=G.current
+        return v and v.adjust[action]*0.001*min(1,v.decisions/12) or 0
+    end
+    function G.exposure(units,pos)
+        local s=G.snapshot and G.snapshot.stats
+        if not s or not s.hp or s.hp<1 or not s.armor then return 1 end
+        local damage=0
+        for i=1,min(#units,24) do
+            local u=units[i]
+            if u.raw_hit and not u.decoy and u.on_me and (u.x-pos.x)^2+(u.y-pos.y)^2<=((u.reach or 180)+150)^2 then
+                damage=damage+u.raw_hit
+            end
+        end
+        local reduction=0.06*s.armor/(1+0.06*math.abs(s.armor))
+        return 1+min(0.27,max(0,damage*(1-reduction)/s.hp-0.045)*1.5)
+    end
     local function where(entry,pos)
         entry.room=run.encounter or "unknown"
         entry.x,entry.y=nil,nil
@@ -57358,6 +57803,9 @@ return function(scope)
         where(b,pos)
         b.at,b.damage,b.source,b.ability=floor(t*100)/100,h.damage,h.source,h.ability
         b.task=run.task or "unknown"
+        b.melee,b.move_ms,b.moved=nil,nil,nil
+        b.build=G.current and G.current.key or nil
+        if G.current then G.current.hits=min(999999999,G.current.hits+1) end
         b.v4_ms,b.v4_dist,b.v4_goal,b.v4_skill,b.v4_state,b.v4_reason=nil,nil,nil,nil,nil,nil
         if run.dodge_ai then
             local dd=run._dodger
@@ -57404,10 +57852,16 @@ return function(scope)
         if not report then return end
         local b={at=floor(t*100)/100,task=run.task or "unknown",damage=0,
             source="unknown",gate=not not (run.backstage_since or run.backstage_open),combat=not not run.utility,dodge=not not run.dodge_ai}
+        if G.current then
+            b.build=G.current.key
+            G.current.deaths=min(999999999,G.current.deaths+1)
+        end
         local h=report.last_hit
         if used>0 and h and h.room==run.encounter and h.x and t>=h.at and t-h.at<=0.35 then
             b.room,b.x,b.y,b.map,b.local_x,b.local_y=h.room,h.x,h.y,h.map,h.local_x,h.local_y
             b.v4_ms,b.v4_dist,b.v4_goal=h.v4_ms,h.v4_dist,h.v4_goal
+            b.melee,b.move_ms,b.moved=h.melee,h.move_ms,h.moved
+            b.build=h.build or b.build
             b.v4_skill,b.v4_state,b.v4_reason=h.v4_skill,h.v4_state,h.v4_reason
         else
             local ok,pos=pcall(Entity.GetAbsOrigin,actor)
@@ -57501,16 +57955,61 @@ return function(scope)
     end
     function E.contact_lead(group)
         if alive and run.dodge_ai and not run.in_airlock and not run.minigame then
-            return contact.level[group]*0.025
+            return contact.level[group]*0.025+(G.current and G.current.lead or 0)*0.001
         end
         return 0
     end
+    -- Separate an observed hit from the guessed cause. Do not train on a spell, an ally,
+    -- a duplicate notification or a hit that couldn't be attributed to an attack.
     function E.contact_hit(data,t)
-        if not alive or not run.dodge_ai or run.in_airlock or run.minigame or data.ability or not data.source then return end
+        if not alive or not report or not run.dodge_ai or run.in_airlock or run.minigame or data.ability
+            or room~=run.encounter or stage~=run.stage_start_at or (last_tick and t<last_tick)
+            or not data.source or not data.target or data.source==actor then return end
+        if data.target~=actor and Entity.GetIndex(data.target)~=Entity.GetIndex(actor) then return end
+        if Entity.IsSameTeam and Entity.IsSameTeam(actor,data.source) then return end
         local c=run.contact
-        if not c or c.hero~=data.target or c.room~=run.encounter or t<c.t or t-c.t>0.25 then return end
-        local v=c.track[data.source]
-        if not v or not v.expected or v.used or t<v.stamp or math.abs(t-v.expected)>0.21 then return end
+        local active=c and c.hero==actor and c.room==run.encounter and c.t and t>=c.t and t-c.t<=0.30
+        local v=active and c.track[data.source]
+        local confirmed=v and v.expected and not v.used and t>=v.stamp and math.abs(t-v.expected)<=0.21
+        local observed=confirmed or (v and v.last and t-v.last<0.24 and v.direct)
+        local range=not confirmed and number(NPC.GetAttackRange,data.source)
+        if not confirmed and (not range or range<=0 or range>=320 or (NPC.IsRanged and NPC.IsRanged(data.source))) then return end
+        if G.last_npc==data.source and G.last_at and t>=G.last_at and t-G.last_at<0.09 then return end
+        G.last_npc,G.last_at=data.source,t
+        local moved,since
+        if active and c.sent and t>=c.sent and t-c.sent<0.65 and c.from_x then
+            local p=Entity.GetAbsOrigin(actor)
+            if p then
+                moved=floor(math.sqrt((p.x-c.from_x)^2+(p.y-c.from_y)^2)+0.5)
+                since=floor((t-c.sent)*1000+0.5)
+            end
+        end
+        local why
+        if run.task=="dodge_manual" then why="manual"
+        elseif run.backstage_since or run.backstage_open then why="exit"
+        elseif NPC.IsStunned and NPC.IsStunned(actor) then why="stunned"
+        elseif run.task=="dc_dodge" or scope.shared.dc_dodger_pending then why="spell"
+        elseif since then why=since<110 and "short_window" or moved<32 and "little_movement" or "hit_after_move"
+        elseif active and c.sealed and t-c.sealed<0.22 then why="no_lane"
+        elseif not active then why="no_check"
+        elseif not v then why="no_target"
+        elseif not confirmed then why="no_windup"
+        else why="no_move" end
+        local total=report.contact or {}
+        report.contact=total
+        total[why]=min(999999999,(tonumber(total[why]) or 0)+1)
+        local last=report.last_hit
+        if last and math.abs(t-(last.at or -1))<0.02 then
+            last.melee,last.move_ms,last.moved=why,since,moved
+        end
+        change()
+        if why=="manual" or why=="exit" or why=="stunned" or why=="spell" then return end
+        if observed and G.current then
+            local m=G.current
+            m.melee=min(999999999,m.melee+1)
+            if why~="no_lane" and why~="little_movement" then m.lead=min(75,m.lead+15) end
+        end
+        if not confirmed then return end
         v.used=true
         local k=v.group
         contact.hits=min(999999999,contact.hits+1)
@@ -57518,10 +58017,11 @@ return function(scope)
         contact.dirty=true
     end
     function E.contact_clear(k)
-        if not alive or not run.dodge_ai or contact.level[k]==0 then return end
+        if not alive or not run.dodge_ai or (contact.level[k]==0 and not (G.current and G.current.lead>0)) then return end
         contact.clean[k]=contact.clean[k]+1
         if contact.clean[k]>=5 then
-            contact.level[k],contact.clean[k]=contact.level[k]-1,0
+            contact.level[k],contact.clean[k]=max(0,contact.level[k]-1),0
+            if G.current then G.current.lead=max(0,G.current.lead-15);change() end
         end
         contact.dirty=true
     end
@@ -57632,6 +58132,7 @@ return function(scope)
         end
     end
     function E.cancel()
+        G.current,G.snapshot,G.next,G.job,G.last_npc,G.last_at=nil,nil,nil,nil,nil,nil
         reset_events()
         actor,room,stage,last_tick,run.dodge_ai,E.combat=nil,nil,nil,nil,nil,nil
         run.contact=nil
@@ -57737,6 +58238,7 @@ return function(scope)
             run.dodge_ai=dodge
         end
         last_tick=t
+        G.poll(hero,t)
         E.sample(hero,t,combat and scope.hp_frac(hero) or 1)
     end
     function E.direct(action,t,hp,pos,dest,blocked,n)
@@ -57759,6 +58261,7 @@ return function(scope)
         local r=history[(first+count-1)%16+1]
         r.t,r.hp,r.damage,r.control=t,hp,damage,interrupted
         r.action=ids[action]
+        r.build=G.current
         r.index=base+r.action
         r.x,r.y,r.dx,r.dy=pos.x,pos.y,dx,dy
         count=count+1
@@ -57771,6 +58274,7 @@ return function(scope)
         if count>0 then interrupted=interrupted+1 end
     end
     local function learn(r,reward,weight)
+        G.reward(r,reward,weight)
         local old=E.bias[r.index]
         local alpha=(reward<0 and 0.125 or 0.055)*weight
         E.bias[r.index]=min(0.45,max(-0.45,old+alpha*(reward-old)))
@@ -58020,10 +58524,12 @@ return function(scope)
         local offset=E.context(hp,blocked,n)
         A.context=offset
         local bias=E.bias
-        if boxed then weight=weight*(1-bias[offset+4]*0.55) end
+        weight=weight*E.gear.exposure(units,pos)
+        local bonus=E.gear.bias
+        if boxed then weight=weight*(1-(bias[offset+4]+bonus(4))*0.55) end
         local reward=can_hit and (0.50+1.30/max(1,target.hits_to_kill or 6)) or 0
         if not ranged and hp>0.65 and run.frontline then reward=reward+0.9 end
-        local stay=reward+(can_hit and bias[offset+1] or 0)-weight*base-max(0,blocked-5)*0.20
+        local stay=reward+(can_hit and bias[offset+1]+bonus(1) or 0)-weight*base-max(0,blocked-5)*0.20
         local best,action,index,x,y=(boxed or unsafe_stay) and -math.huge or stay+0.36,nil,nil,nil,nil
         local option_count = 0
         if boxed or unsafe_stay or base>0.15 or blocked>=5 then
@@ -58049,13 +58555,13 @@ return function(scope)
                         elseif urgent and not light and #units>=3 and #units<=12 then
                             score=score-min(4,navigation.pack_pressure(pos.x,pos.y,pos.x+dx,pos.y+dy,units))*0.30
                         end
-                        if not boxed then score=score+bias[offset+1+j] end
+                        if not boxed then score=score+bias[offset+1+j]+bonus(1+j) end
                         if target and ranged then
                             local tx=target.x-pos.x+(target.vx or 0)*0.5-dx
                             local ty=target.y-pos.y+(target.vy or 0)*0.5-dy
                             if tx*tx+ty*ty<=range*range then score=score+0.22 end
                         end
-                        if not A.open[i%12+1] and not A.open[(i+10)%12+1] then score=score-0.65+(boxed and bias[offset+4] or 0) end
+                        if not A.open[i%12+1] and not A.open[(i+10)%12+1] then score=score-0.65+(boxed and bias[offset+4]+bonus(4) or 0) end
                         if A.hold and t<A.hold then score=score+0.42*(ux*A.dx+uy*A.dy) end
                         if (spell_clear or path_clear) and score>best then
                             local rank = option_count+1
@@ -60026,7 +60532,7 @@ local function nearest_pickup(hero, radius, opts)
 								log("pickup dbg", desc:sub(1, 90))
 							end
 						end
-						local hp_yield = (kind == "hp") and (hp < allow_hp_t) and TEAM.should_yield_hp_orb(hero, o)
+						local hp_yield = (kind == "hp") and (hp < allow_hp_t) and not (opts and opts.resources) and TEAM.should_yield_hp_orb(hero, o)
 						if hp_yield then
 							think_log("TEAM", "yield_hp", string.format("Уступаю HP-орб более просевшему союзнику (мой HP=%d%%)", math.floor(hp * 100)), 4.0)
 						end
@@ -60036,6 +60542,7 @@ local function nearest_pickup(hero, radius, opts)
 						local fresh_drop=kind=="other" and run.in_airlock and site and t>=site.at and t-site.at<=22
 							and t<(run.chest_loot_until or 0) and (o-site.p):Length2D()<=440
 						local skip_kind = (kind == "hazard")
+							or (opts and opts.resources and kind~="hp" and kind~="mana")
 							or (opts and opts.chest_only and kind~="life" and not fresh_drop)
 							or (kind == "hp" and (hp >= allow_hp_t or hp_yield))
 							or (kind == "mana" and mp >= allow_mp_t)
